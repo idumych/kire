@@ -6,6 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
+use crate::jail;
 use crate::util;
 
 #[derive(Clone, Debug)]
@@ -19,6 +20,10 @@ pub struct SpawnRequest {
     pub detached: bool,
     pub log_path: Option<PathBuf>,
     pub setsid: bool,
+    /// Put the new team into its own jail when the host supports team jails.
+    /// Only container launches enable this; exec/build processes stay in the
+    /// host's process namespace.
+    pub team_jail: bool,
 }
 
 pub fn spawn_in_rootfs(request: &SpawnRequest) -> Result<Child> {
@@ -38,6 +43,7 @@ pub fn spawn_in_rootfs(request: &SpawnRequest) -> Result<Child> {
     let uid = request.uid;
     let gid = request.gid;
     let setsid = request.setsid;
+    let team_jail = request.team_jail && jail::team_jail_supported();
 
     let mut command = Command::new(&executable);
     command.args(&request.argv[1..]);
@@ -69,6 +75,9 @@ pub fn spawn_in_rootfs(request: &SpawnRequest) -> Result<Child> {
         command.pre_exec(move || {
             if setsid && libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if team_jail {
+                jail::enter_team_jail()?;
             }
             libc::umask(0o022);
             if libc::chroot(root_c.as_ptr()) != 0 {

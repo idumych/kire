@@ -11,6 +11,7 @@ use crate::build::{self, BuildOptions};
 use crate::container::{
     self, CreateOptions, MountSpec,
 };
+use crate::jail;
 use crate::layer;
 use crate::oci::{History, ImageConfig, MEDIA_TYPE_OCI_INDEX, MEDIA_TYPE_OCI_MANIFEST};
 use crate::reference::ImageReference;
@@ -745,6 +746,12 @@ pub fn info(store: &Store) -> Result<()> {
     } else {
         "unfiltered"
     };
+    let team_jail = if jail::team_jail_supported() {
+        "available"
+    } else {
+        "unavailable"
+    };
+    println!("  Team jails:   {team_jail}");
     println!(
         "  Isolation:    chroot (native Haiku), bindfs /dev ({dev_filter}), \
          no namespaces or cgroups"

@@ -591,6 +591,7 @@ pub fn start_container(
         detached: false,
         log_path: None,
         setsid: false,
+        team_jail: true,
     };
     let mut child = match runtime::spawn_in_rootfs(&request) {
         Ok(child) => child,
@@ -677,6 +678,7 @@ pub fn supervise(store: &Store, id: &str) -> Result<i32> {
         detached: true,
         log_path: Some(log_path),
         setsid: false,
+        team_jail: true,
     };
     let mut child = match runtime::spawn_in_rootfs(&request) {
         Ok(child) => child,
@@ -810,6 +812,7 @@ pub fn exec_container(
         detached: false,
         log_path: None,
         setsid: false,
+        team_jail: false,
     };
     let status = runtime::run_in_rootfs(&request)?;
     Ok(exit_status_code(status))

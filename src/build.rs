@@ -251,6 +251,7 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                     detached: false,
                     log_path: None,
                     setsid: false,
+                    team_jail: false,
                 };
                 let status = runtime::run_in_rootfs(&request)
                     .with_context(|| format!("RUN failed at line {}", instruction.line))?;

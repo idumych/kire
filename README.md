@@ -50,6 +50,10 @@ isolation primitive.
 * Native `/dev` provided by a read-only `bindfs` mount of the host's `/dev`.
   When the installed bindfs supports `include`/`exclude`, `/dev` is filtered
   to a safe set of device nodes; otherwise kire falls back to the full mount.
+* Team jails used automatically when the host kernel provides
+  `enter_team_jail()`. A container team only sees and signals teams in its own
+  jail and cannot perform host-wide operations. Detection is dynamic, so kire
+  still runs on hosts without team-jail support.
 
 ## Requirements
 
@@ -228,16 +232,24 @@ behavior can be tuned with:
   `null` is always kept).
 * `KIRE_DEV_EXCLUDE=pattern,...` — add a denylist.
 
+When the host kernel supports team jails (`kire info` reports
+`Team jails: available`), kire enters a new jail in the child before `execve()`.
+The container team then only sees and signals teams in its own jail, and
+processes it forks inherit the jail. Detection looks up `enter_team_jail()`
+dynamically and verifies it with a short forked probe, so the same binary
+works on hosts without the syscall.
+
 The child process is configured with Rust's `CommandExt::pre_exec` and libc:
 
 ```
-setsid (optional) -> chroot(rootfs) -> chdir(cwd) -> setgid/setuid -> execve
+setsid (optional) -> enter_team_jail (when available) -> chroot(rootfs)
+    -> chdir(cwd) -> setgid/setuid -> execve
 ```
 
 No Linux namespaces, cgroups, seccomp, or network namespaces are involved;
 Haiku does not have those facilities. Isolation is therefore **filesystem
-confinement**, not a security boundary. Do not run untrusted images or bind
-untrusted host paths.
+confinement plus optional team-jail process isolation**, not a security
+boundary. Do not run untrusted images or bind untrusted host paths.
 
 ### Images
 
@@ -307,7 +319,7 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 | Feature            | Description                                        | Haiku                                       | R5 OS | RenkuOS |
 |--------------------|----------------------------------------------------|---------------------------------------------|-------|---------|
 | bindfs filtering   | Improved security via limited devfs access         | [No](https://dev.haiku-os.org/ticket/20556) | No    | [Yes](https://github.com/RenkuOS/Source/commit/f5afc2585ac97e977d7b0bb59107567ed9d6cf29) |
-| team jails         | Ability for container teams to be jailed from host | [No](https://dev.haiku-os.org/ticket/19455) | No    | [No](https://github.com/RenkuOS/Source/issues/1166) |
+| team jails         | Ability for container teams to be jailed from host | [No](https://dev.haiku-os.org/ticket/19455) | No    | [Yes](https://github.com/RenkuOS/Source/commit/942602f6a1b294922d35147c20797f1c37824595) |
 
 ## Limitations
 
@@ -316,8 +328,9 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
   `run alpine` intentionally refuses unless `--allow-foreign` is passed (and
   then the exec fails).
 * No namespaces, cgroups, PID isolation, network isolation, or capability
-  model. The container shares the host network, process table, and devices
-  exposed through `/dev`.
+  model. On hosts with team-jail support a container only sees and signals
+  teams in its own jail; otherwise it shares the host process table. The
+  container shares the host network and the devices exposed through `/dev`.
 * Container rootfs is a full copy. BFS has no hard links, reflinks, or
   overlayfs, so each container consumes its image size on disk. `--rm` is
   recommended for ephemeral workloads.

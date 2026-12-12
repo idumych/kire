@@ -4,6 +4,7 @@ mod auth;
 mod build;
 mod commands;
 mod container;
+mod jail;
 mod layer;
 mod oci;
 mod reference;
