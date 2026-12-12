@@ -299,6 +299,16 @@ kire info
 Global options are `--root DIR` and `--dev-filter auto|on|off`. The latter is
 equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 
+## Compatibility
+
+> Feature compatibility differs between the various *iku distributions. kire will
+> detect various security features and use what the host OS provides. (kire info shows the list)
+
+| Feature            | Description                                        | Haiku                                       | RenkuOS |
+|--------------------|----------------------------------------------------|---------------------------------------------|---------|
+| bindfs filtering   | Improved security via limited devfs access         | [No](https://dev.haiku-os.org/ticket/20556) | Yes     |
+| team jails         | Ability for container teams to be jailed from host | [No](https://dev.haiku-os.org/ticket/19455) | [No](https://github.com/RenkuOS/Source/issues/1166) |
+
 ## Limitations
 
 * **Haiku binaries only.** OCI is used as a packaging/transport format; Linux
@@ -308,10 +318,6 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 * No namespaces, cgroups, PID isolation, network isolation, or capability
   model. The container shares the host network, process table, and devices
   exposed through `/dev`.
-* `/dev` is a read-only bindfs mount of the host `/dev`. With a bindfs that
-  supports `include`/`exclude` it is filtered to safe device nodes; with an
-  older bindfs the full host `/dev` is exposed. Even filtered, chroot is not a
-  security boundary.
 * Container rootfs is a full copy. BFS has no hard links, reflinks, or
   overlayfs, so each container consumes its image size on disk. `--rm` is
   recommended for ephemeral workloads.
