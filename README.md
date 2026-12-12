@@ -306,7 +306,7 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 
 | Feature            | Description                                        | Haiku                                       | RenkuOS |
 |--------------------|----------------------------------------------------|---------------------------------------------|---------|
-| bindfs filtering   | Improved security via limited devfs access         | [No](https://dev.haiku-os.org/ticket/20556) | Yes     |
+| bindfs filtering   | Improved security via limited devfs access         | [No](https://dev.haiku-os.org/ticket/20556) | [Yes](https://github.com/RenkuOS/Source/commit/f5afc2585ac97e977d7b0bb59107567ed9d6cf29) |
 | team jails         | Ability for container teams to be jailed from host | [No](https://dev.haiku-os.org/ticket/19455) | [No](https://github.com/RenkuOS/Source/issues/1166) |
 
 ## Limitations
