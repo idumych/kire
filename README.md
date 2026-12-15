@@ -242,8 +242,8 @@ works on hosts without the syscall.
 The child process is configured with Rust's `CommandExt::pre_exec` and libc:
 
 ```
-setsid (optional) -> enter_team_jail (when available) -> chroot(rootfs)
-    -> chdir(cwd) -> setgid/setuid -> execve
+setsid (optional) -> chroot(rootfs) -> chdir(cwd)
+    -> enter_team_jail (when available) -> setgid/setuid -> execve
 ```
 
 No Linux namespaces, cgroups, seccomp, or network namespaces are involved;

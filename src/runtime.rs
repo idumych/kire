@@ -76,15 +76,16 @@ pub fn spawn_in_rootfs(request: &SpawnRequest) -> Result<Child> {
             if setsid && libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if team_jail {
-                jail::enter_team_jail()?;
-            }
             libc::umask(0o022);
             if libc::chroot(root_c.as_ptr()) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::chdir(cwd_c.as_ptr()) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            // A jailed team cannot chroot(), so set up the rootfs first.
+            if team_jail {
+                jail::enter_team_jail()?;
             }
             if uid != 0 && libc::setgroups(0, std::ptr::null()) != 0 {
                 return Err(std::io::Error::last_os_error());
