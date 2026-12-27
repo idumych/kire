@@ -823,10 +823,14 @@ pub fn remove_container(store: &Store, id_or_name: &str, force: bool) -> Result<
     // A Linux container's supervisor may still be writing volumes back
     // after the VM exited: it counts as running until it is done.
     let mut run_lock = None;
+    let mut busy = false;
     if state.is_vm() {
-        run_lock = vmrun::lock_container(&dir)?;
+        match vmrun::lock_container(&dir)? {
+            vm::TryLock::Locked(lock) => run_lock = Some(lock),
+            vm::TryLock::Busy => busy = true,
+            vm::TryLock::Missing => {}
+        }
     }
-    let busy = state.is_vm() && run_lock.is_none();
     if busy || (state.status == "running" && util::is_alive(state.pid)) {
         if !force {
             bail!(
@@ -842,7 +846,11 @@ pub fn remove_container(store: &Store, id_or_name: &str, force: bool) -> Result<
         }
         state = load_state(&dir)?;
         if state.is_vm() {
-            run_lock = Some(vmrun::claim_container(&dir, &state.name)?);
+            match vmrun::lock_container(&dir)? {
+                vm::TryLock::Locked(lock) => run_lock = Some(lock),
+                vm::TryLock::Missing => {}
+                vm::TryLock::Busy => bail!("container {} is still running", state.name),
+            }
         }
     }
     if state.is_vm() {
