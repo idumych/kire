@@ -168,37 +168,45 @@ build disk (unpack mode, incremental: vda backing = previous disk, one layer).
 
 ### Volumes (`-v`) on the disk
 
-Each volume is a raw disk (`vdc`… after any other disks, in `-v` order).
+Each volume is a raw input disk, attached read-only; a rw volume also gets
+an output disk right after it (`vdc`, `vdd`… after any other disks, in `-v`
+order; config `"dev"` and `"out"`).
 
-In: the host folder as a plain tar at byte 0, zero-padded. Its first entry
-is always `./` (dir, 0755, root), so an input disk never starts with
-`KIREVOL1`. kire's own store is never packed: a volume inside it is
-refused, a volume containing it (`-v ~:/root`) leaves it out. Each file is
-packed at the size it had when stat'ed. Size: tar rounded up to 1 MiB, plus,
-for rw volumes only, max(tar, 64 MiB) of room for the write-back. BFS has no
-sparse files, so on Haiku every byte of that padding is really written:
-read-only volumes get none. A run that grows a rw folder past the room is
-not copied back (the guest says so in vm.log; the folder stays as it was).
+In: the host folder as a plain tar, no padding (a tar is whole 512-byte
+blocks). Its first entry is always `./` (dir, 0755, root). kire's own store
+is never packed: a volume inside it is refused, a volume containing it
+(`-v ~:/root`) leaves it out (and copy-back never writes there). Each file
+is packed at the size it had when stat'ed.
+
+Output disk: an empty qcow2 of 64 GiB virtual size. Why: BFS has no sparse
+files, so the old layout (room to grow on the raw input disk, 2× the folder,
+min 64 MiB) was really written on every start and still capped how much a
+run could add. A qcow2 grows only as the guest writes, so the only limit is
+the guest's tmpfs (its memory); the host reads it back with the same
+`Qcow2Reader` as build-step outputs. The input disk stays exactly the tar.
 
 For a rw volume the host also writes a manifest next to the disk
 (`containers/<id>/vol/vol<i>.manifest`): one JSON line per path with type,
 mode, size, mtime (s, ns), inode and symlink target, plus a SHA-256 of the
 contents for files whose mtime is within a second of the copy-in (the tar
 keeps whole seconds, so a guest edit in that second could not be told
-apart, as with git's "racily clean" entries).
+apart, as with git's "racily clean" entries). Paths left out are recorded
+as such.
 
 Out (rw volumes, after the command and all its processes ended): the guest
-sends `{"t":"writeback"}`, writes the tar from byte 16 on, syncs, writes the
-header at byte 0 (`KIREVOL1`, u64 LE length N; N bytes of uncompressed tar,
-relative names), syncs again, and only then sends `exit`.
+sends `{"t":"writeback"}`, writes the tar from byte 16 of the output disk,
+syncs, writes the header at byte 0 (`KIREVOL1`, u64 LE length N; N bytes of
+uncompressed tar, relative names), syncs again, and only then sends `exit`.
 
 Copy-back (`src/vmvol.rs`, after QEMU exited) happens only if the guest sent
 `exit` and the header is valid; after a killed VM, a crash or an `error`, the
-folder is left untouched (with a warning if it was rw). The tar is checked
-whole first (absolute or `..` names, a path twice, an entry before its
+folder is left untouched (with a warning if it was rw). The host first
+copies header and tar out of the qcow2 into `vol<i>.ret` (raw). The tar is
+checked whole (absolute or `..` names, a path twice, an entry before its
 folder, a hard link to anything but an earlier file: refused, nothing
-changed). Then, comparing the guest's tar, the manifest and the host folder
-as it is now:
+changed). Modes are masked with 0o1777 (no setuid/setgid onto the host);
+owners are never changed. Then, comparing the guest's tar, the manifest and
+the host folder as it is now:
 
 - a path the guest left as it was given (same type and mode; files: same
   size and mtime, and contents when hashed; symlinks: same target) is not
@@ -211,25 +219,42 @@ as it is now:
 - a path that was copied in and is gone in the guest is deleted only if the
   host's copy is unchanged; folders only when empty (a folder that got new
   files on the host is kept);
-- paths created on the host during the run are never touched; two
-  containers sharing a rw volume no longer overwrite each other wholesale:
-  the second one's changes to paths the first changed are kept out;
-- a changed regular file that is a regular file on the host too is
-  rewritten in place (same inode: BFS attributes, xattrs, hard links and
-  the file's identity survive); a new file is written to a temp name and
-  renamed; a read-only file that can't be opened for writing is replaced
-  that way too. Owners are never changed.
+- paths created on the host during the run, and anything at or below a path
+  left out at copy-in, are never touched; two containers sharing a rw
+  volume don't overwrite each other: the second one's changes to paths the
+  first changed are kept out;
+- files and symlinks are replaced atomically: written under a temp name and
+  renamed over the old one, so a failure leaves the old file. The one
+  exception is a changed regular file that is a regular file with one link
+  on the host: it is rewritten in place (same inode, so BFS attributes and
+  xattrs survive) when the new contents fit in its size plus the free space
+  (checked with `fstatvfs`), so it can't run out of space half way; just
+  before writing, its metadata on the open descriptor must still be what the
+  decision was based on. A file with more than one link (other names may be
+  outside the folder; BFS has none) is replaced by rename, so its other
+  names keep the old contents. Replacing by rename gives a new inode: BFS
+  attributes of a file that could not be rewritten in place are not carried
+  over (that is only read-only files, which root never meets on Haiku, and
+  hard-linked files; copying attributes would need the Haiku `fs_*_attr`
+  calls, untested so far, so it is left out). Not enough free space for the
+  new contents: that path fails and the old file stays;
 - nothing is done through a symlink: every parent is checked to be a real
-  folder, files are opened with `O_NOFOLLOW`, folder modes are set last
-  (deepest first) through an `O_NOFOLLOW|O_DIRECTORY` descriptor.
+  folder, files are opened with `O_NOFOLLOW` (on Haiku too: the VFS refuses
+  a symlink with `B_LINK_LIMIT` in `check_open_mode`), folder modes are set
+  last (deepest first) through an `O_NOFOLLOW|O_DIRECTORY` descriptor.
 
-Before changing a path, its name is appended to `vol<i>.journal`. If
-kire is killed during copy-back, or a path fails, the disk, manifest and
-journal are kept with a `copyback-pending` marker, and the next start of the
-container finishes the copy-back first (paths in the journal count as
-kire's, not as host edits; paths already equal to the guest's version are
-skipped); if that fails too, kire warns and drops it. A copy-back problem
-never changes the container's exit code.
+Journal (`vol<i>.journal`): after each change, the path and the host's state
+right after it (or "removed"); before a rewrite in place, an intent line,
+synced. If kire is killed during copy-back or a path fails, the input and
+returned files, manifest and journal are kept with a synced
+`copyback-pending` marker; `--rm` then keeps the container and says
+`kire start <name>` retries and `kire rm <name>` drops the changes. The next
+start finishes the copy-back first: a path counts as kire's own only if the
+host still has exactly the state the journal recorded; anything the user
+changed since is kept and listed; a file whose rewrite in place was started
+and not finished is listed ("kire was interrupted while rewriting it: check
+it"), never trusted. If that retry fails too, kire warns and drops it. A
+copy-back problem never changes the container's exit code.
 
 `kire stop` waits (up to 30 min) instead of killing QEMU at its timeout when
 the guest has sent `writeback`, so a large volume under TCG is not lost.
@@ -462,7 +487,8 @@ padding after it is fine), extracted into a tmpfs mounted at `target`
 (volumes live in guest RAM: keep them well under `--memory`), remounted
 read-only for `readonly`. The input's `./` entry sets the mount point's
 owner and mode. Out (rw only, after the command and all its processes
-ended, before `exit`): `{"t":"writeback"}`, then the tar from byte 16, sync,
+ended, before `exit`), to `volumes[].out` (absent: `dev`):
+`{"t":"writeback"}`, then the tar from byte 16, sync,
 then `KIREVOL1`, u64 LE length N at byte 0, sync (N bytes of tar: relative
 names, dirs/files/symlinks/hard links, modes, owners, mtimes). If it does
 not fit on the disk or can't be written, the first 16 bytes are zeroed and

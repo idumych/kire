@@ -72,9 +72,12 @@ machine, started with QEMU.
   changed, created or deleted, and only after the container exited cleanly
   (a killed VM changes nothing). Files you edit, create or delete in the
   folder during the run keep your version (kire warns about each one where
-  the container changed it too). Changed files are rewritten in place, so
-  their BFS attributes and hard links survive; folders the container removed
-  are deleted only if empty. kire's store is never copied into a volume.
+  the container changed it too). Changed files are rewritten in place when
+  that can't fail half way, so their BFS attributes survive; otherwise (and
+  for new files) the new version replaces the old one in a single rename.
+  Folders the container removed are deleted only if empty. kire's store is
+  never copied into a volume. If a copy-back fails, the container is kept
+  even with `--rm`: `kire start` retries it, `kire rm` drops the changes.
 - **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
   `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
   overlay; the changes come back as an OCI layer. The result is a normal

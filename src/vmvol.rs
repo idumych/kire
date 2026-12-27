@@ -3,32 +3,34 @@
 //! A Linux container runs in its own VM, so a host folder can't be bind
 //! mounted. Instead it is copied in and, for read-write volumes, copied back:
 //!
-//! - `prepare_volumes` packs each host folder into a plain tar at byte 0 of a
-//!   raw disk file (zero padded; rw volumes get room to grow) that the
-//!   launcher attaches as `/dev/vdc`, `/dev/vdd`, ... in order. The tar's
-//!   first entry is always `./`, so an input disk never starts with the
-//!   write-back magic. For rw volumes it also writes a manifest of what the
-//!   folder held (type, mode, size, mtime, inode, symlink target per path).
-//!   `VmVolume::config_entry` is the matching entry for the config's
-//!   `"volumes"` list.
-//! - When the command ends, the guest writes rw volumes back to the start of
-//!   the same disk: ASCII `KIREVOL1`, a little-endian u64 length N, then N
-//!   bytes of uncompressed tar with paths relative to the volume root.
+//! - `prepare_volumes` packs each host folder into a plain tar on a raw disk
+//!   file (no padding: BFS has no sparse files), attached read-only. Its
+//!   first entry is always `./`. A rw volume also gets an empty qcow2 output
+//!   disk (64 GiB virtual, grows only as the guest writes) and a manifest of
+//!   what the folder held (type, mode, size, mtime, inode, symlink target per
+//!   path). The launcher attaches the disks in the order `VmVolume::drives`
+//!   lists them; `VmVolume::config_entry` is the matching entry for the
+//!   config's `"volumes"` list.
+//! - When the command ends, the guest writes each rw volume to its output
+//!   disk: ASCII `KIREVOL1`, a little-endian u64 length N, then N bytes of
+//!   uncompressed tar with paths relative to the volume root.
 //! - `finish_volumes` (after QEMU exited, and only if the guest reported
-//!   `exit`) applies what the guest changed relative to the manifest: see
-//!   `apply_changes`. Host-side changes made during the run are kept. Paths
-//!   that are absolute or contain `..`, duplicates and entries before their
-//!   folder make it refuse the whole tar; it never follows a symlink while
-//!   writing, so nothing outside the folder is touched.
+//!   `exit`) copies that out of the qcow2 into a raw file and applies what
+//!   the guest changed relative to the manifest: see `apply_changes`.
+//!   Host-side changes made during the run are kept. Paths that are absolute
+//!   or contain `..`, duplicates and entries before their folder make it
+//!   refuse the whole tar; it never follows a symlink while writing, so
+//!   nothing outside the folder is touched.
 //!
 //! API used by the launcher (src/vmrun.rs):
 //!
 //! ```ignore
-//! pub struct VmVolume { pub host, pub target, pub readonly, pub disk, pub dev }
-//! impl VmVolume { pub fn config_entry(&self) -> serde_json::Value }
+//! pub struct VmVolume { pub host, pub target, pub readonly, pub disk, pub dev, pub out, pub out_dev }
+//! impl VmVolume { pub fn config_entry(&self) -> serde_json::Value; pub fn drives(&self) -> Vec<(PathBuf, &str, bool)> }
 //! pub fn prepare_volumes(work_dir: &Path, mounts: &[MountSpec], first_dev: usize, store_root: &Path) -> Result<Vec<VmVolume>>
 //! // After QEMU exited; `guest_exited`: the guest sent `exit`.
 //! pub fn finish_mounts(work_dir: &Path, mounts: &[MountSpec], guest_exited: bool) -> Result<()>
+//! pub fn copyback_pending(work_dir: &Path) -> bool
 //! pub fn dev_name(index: usize) -> String   // 0 -> "vda", 2 -> "vdc"
 //! ```
 
@@ -50,13 +52,16 @@ use crate::container::MountSpec;
 /// Magic the guest writes before a read-write volume's tar.
 pub const RETURN_MAGIC: &[u8; 8] = b"KIREVOL1";
 const MIB: u64 = 1024 * 1024;
-/// Minimum free room on a rw volume disk for the guest to write the folder back.
-const MIN_SLACK: u64 = 64 * MIB;
-/// In the volumes dir: the guest exited and the rw disks still hold
-/// write-backs that were not fully applied (retried at the next start).
+/// Virtual size of a rw volume's output disk (qcow2: costs nothing until
+/// written; the guest's tmpfs, i.e. its memory, is the real limit).
+const OUT_DISK_SIZE: u64 = 64 << 30;
+/// In the volumes dir: the guest exited and the rw volumes' write-backs were
+/// not fully applied (retried at the next start).
 const PENDING: &str = "copyback-pending";
 /// How many "kept the host's version" lines to print per volume.
 const KEPT_SHOWN: usize = 20;
+/// Guest modes are masked with this: no setuid/setgid onto the host.
+const MODE_MASK: u32 = 0o1777;
 
 #[derive(Clone, Debug)]
 pub struct VmVolume {
@@ -65,19 +70,47 @@ pub struct VmVolume {
     /// Absolute path in the container.
     pub target: String,
     pub readonly: bool,
-    /// Raw disk file to attach (`format=raw`, read-only when `readonly`).
+    /// Raw disk file holding the input tar (attached read-only).
     pub disk: PathBuf,
-    /// Guest device name, e.g. "vdc".
+    /// Guest device name of `disk`, e.g. "vdc".
     pub dev: String,
+    /// rw volumes: the qcow2 output disk the guest writes back to.
+    pub out: Option<PathBuf>,
+    pub out_dev: Option<String>,
 }
 
 impl VmVolume {
+    fn new(work_dir: &Path, i: usize, host: PathBuf, mount: &MountSpec) -> VmVolume {
+        VmVolume {
+            host,
+            target: mount.target.clone(),
+            readonly: mount.readonly,
+            disk: work_dir.join(format!("vol{i}.raw")),
+            dev: String::new(),
+            out: (!mount.readonly).then(|| work_dir.join(format!("vol{i}.out.qcow2"))),
+            out_dev: None,
+        }
+    }
+
     pub fn config_entry(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut entry = serde_json::json!({
             "dev": self.dev,
             "target": self.target,
             "readonly": self.readonly,
-        })
+        });
+        if let Some(out) = &self.out_dev {
+            entry["out"] = out.clone().into();
+        }
+        entry
+    }
+
+    /// (path, format, readonly) of the disks to attach, in device order.
+    pub fn drives(&self) -> Vec<(PathBuf, &'static str, bool)> {
+        let mut out = vec![(self.disk.clone(), "raw", true)];
+        if let Some(disk) = &self.out {
+            out.push((disk.clone(), "qcow2", false));
+        }
+        out
     }
 
     fn manifest(&self) -> PathBuf {
@@ -88,8 +121,17 @@ impl VmVolume {
         self.disk.with_extension("journal")
     }
 
+    /// The write-back copied out of the qcow2: header and tar, raw.
+    fn returned(&self) -> PathBuf {
+        self.disk.with_extension("ret")
+    }
+
     fn remove_files(&self) {
         let _ = fs::remove_file(&self.disk);
+        if let Some(out) = &self.out {
+            let _ = fs::remove_file(out);
+        }
+        let _ = fs::remove_file(self.returned());
         let _ = fs::remove_file(self.manifest());
         let _ = fs::remove_file(self.journal());
     }
@@ -109,7 +151,13 @@ pub fn dev_name(index: usize) -> String {
     }
 }
 
-/// Pack each volume's host folder into a disk file below `work_dir`.
+/// A copy-back of the last run is unfinished: the container dir holds the
+/// only copy of those changes (don't auto-remove it).
+pub fn copyback_pending(work_dir: &Path) -> bool {
+    work_dir.join(PENDING).exists()
+}
+
+/// Pack each volume's host folder into disk files below `work_dir`.
 /// `first_dev` is the index of the first free virtio disk (2 = vdc).
 /// `store_root` (kire's store) is never packed: a volume inside it is
 /// refused, and a volume containing it leaves it out.
@@ -119,13 +167,13 @@ pub fn prepare_volumes(
     first_dev: usize,
     store_root: &Path,
 ) -> Result<Vec<VmVolume>> {
-    if work_dir.join(PENDING).exists() {
+    if copyback_pending(work_dir) {
         // The last run's changes were not fully applied (kire was killed
         // while copying back, or it failed): try once more before the disks
         // are overwritten.
         eprintln!("kire: copying back the volumes of the last run first");
         let _ = finish_mounts(work_dir, mounts, true);
-        if work_dir.join(PENDING).exists() {
+        if copyback_pending(work_dir) {
             eprintln!(
                 "kire: warning: giving up on the last run's volume changes that could not be copied back"
             );
@@ -138,6 +186,7 @@ pub fn prepare_volumes(
     fs::create_dir_all(work_dir).with_context(|| format!("creating {}", work_dir.display()))?;
     let store = fs::canonicalize(store_root).unwrap_or_else(|_| store_root.to_path_buf());
     let mut volumes = Vec::new();
+    let mut next_dev = first_dev;
     for (i, mount) in mounts.iter().enumerate() {
         let host = fs::canonicalize(&mount.source)
             .with_context(|| format!("volume source does not exist: {}", mount.source))?;
@@ -154,26 +203,23 @@ pub fn prepare_volumes(
                 store.display()
             );
         }
-        let volume = VmVolume {
-            host,
-            target: mount.target.clone(),
-            readonly: mount.readonly,
-            disk: work_dir.join(format!("vol{i}.raw")),
-            dev: dev_name(first_dev + i),
-        };
-        let _ = fs::remove_file(volume.journal());
-        let manifest = (!volume.readonly).then(|| volume.manifest());
-        if manifest.is_none() {
-            let _ = fs::remove_file(volume.manifest());
-        }
+        let mut volume = VmVolume::new(work_dir, i, host, mount);
+        volume.remove_files();
+        volume.dev = dev_name(next_dev);
+        next_dev += 1;
+        let manifest = volume.out.is_some().then(|| volume.manifest());
         write_volume_disk(
             &volume.host,
             &volume.disk,
             manifest.as_deref(),
-            volume.readonly,
             Some(&store),
         )
         .with_context(|| format!("packing volume {}", volume.host.display()))?;
+        if let Some(out) = &volume.out {
+            crate::vm::create_qcow2(out, OUT_DISK_SIZE, None)?;
+            volume.out_dev = Some(dev_name(next_dev));
+            next_dev += 1;
+        }
         volumes.push(volume);
     }
     Ok(volumes)
@@ -185,14 +231,12 @@ pub fn finish_mounts(work_dir: &Path, mounts: &[MountSpec], guest_exited: bool) 
     let volumes: Vec<VmVolume> = mounts
         .iter()
         .enumerate()
-        .map(|(i, mount)| VmVolume {
-            host: fs::canonicalize(&mount.source).unwrap_or_else(|_| PathBuf::from(&mount.source)),
-            target: mount.target.clone(),
-            readonly: mount.readonly,
-            disk: work_dir.join(format!("vol{i}.raw")),
-            dev: String::new(),
+        .map(|(i, mount)| {
+            let host =
+                fs::canonicalize(&mount.source).unwrap_or_else(|_| PathBuf::from(&mount.source));
+            VmVolume::new(work_dir, i, host, mount)
         })
-        .filter(|volume| volume.disk.is_file())
+        .filter(|volume| volume.disk.is_file() || volume.returned().is_file())
         .collect();
     finish_volumes(work_dir, &volumes, guest_exited)
 }
@@ -205,7 +249,9 @@ pub fn finish_mounts(work_dir: &Path, mounts: &[MountSpec], guest_exited: bool) 
 pub fn finish_volumes(work_dir: &Path, volumes: &[VmVolume], guest_exited: bool) -> Result<()> {
     let pending = work_dir.join(PENDING);
     if guest_exited && volumes.iter().any(|v| !v.readonly) {
-        File::create(&pending).with_context(|| format!("creating {}", pending.display()))?;
+        File::create(&pending)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("creating {}", pending.display()))?;
     }
     let mut first_err = None;
     for volume in volumes {
@@ -235,22 +281,68 @@ pub fn finish_volumes(work_dir: &Path, volumes: &[VmVolume], guest_exited: bool)
     }
 }
 
+/// Copy the guest's write-back out of the qcow2 output disk into
+/// `returned` (header + tar, raw). False if the guest wrote none.
+fn spool_returned(out: &Path, returned: &Path) -> Result<bool> {
+    let file = File::open(out).with_context(|| format!("opening {}", out.display()))?;
+    let reader = crate::vmbuild::Qcow2Reader::open(file)?;
+    let total = reader.size();
+    let mut reader = BufReader::with_capacity(MIB as usize, reader);
+    let mut head = [0u8; 16];
+    reader.read_exact(&mut head)?;
+    if &head[..8] != RETURN_MAGIC {
+        return Ok(false);
+    }
+    let len = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    if len > total - 16 {
+        bail!("volume disk {} has a bad length {len}", out.display());
+    }
+    let tmp = returned.with_extension("ret-tmp");
+    let mut spool = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    spool.write_all(&head)?;
+    if io::copy(&mut (&mut reader).take(len), &mut spool)? != len {
+        bail!("volume disk {} is truncated", out.display());
+    }
+    spool.sync_all()?;
+    fs::rename(&tmp, returned)?;
+    Ok(true)
+}
+
 fn copy_back(volume: &VmVolume) -> Result<()> {
-    let Some(guest) = read_guest_tar(&volume.disk)? else {
-        // Permanent: the guest said why on the console (vm.log).
-        eprintln!(
-            "kire: warning: volume {} was not copied back: the container did not write it back (see the container's vm.log)",
-            volume.host.display()
-        );
-        return Ok(());
-    };
-    let recorded = load_manifest(&volume.manifest())?;
-    let data = File::open(&volume.disk)?;
+    let returned = volume.returned();
+    // An interrupted copy-back already has it.
+    if !returned.is_file() {
+        let written = match &volume.out {
+            Some(out) => spool_returned(out, &returned)?,
+            None => false,
+        };
+        if !written {
+            // Permanent: the guest said why on the console (vm.log).
+            eprintln!(
+                "kire: warning: volume {} was not copied back: the container did not write it back (see the container's vm.log)",
+                volume.host.display()
+            );
+            return Ok(());
+        }
+    }
+    if let Some(out) = &volume.out {
+        let _ = fs::remove_file(out);
+    }
+    let guest = read_guest_tar(&returned)?.context("the copied-out write-back has no header")?;
+    let (recorded, excluded) = load_manifest(&volume.manifest())?;
+    let data = File::open(&returned)?;
     let mut journal = Journal::open(&volume.journal())?;
-    let outcome = apply_changes(&volume.host, &data, &guest, &recorded, &mut journal)?;
+    let outcome = apply_changes(
+        &volume.host,
+        &data,
+        &guest,
+        &recorded,
+        &excluded,
+        &mut journal,
+    )?;
     if !outcome.kept.is_empty() {
         eprintln!(
-            "kire: warning: volume {}: kept the host's version of {} path(s) changed on the host during the run:",
+            "kire: warning: volume {}: kept the host's version of {} path(s):",
             volume.host.display(),
             outcome.kept.len()
         );
@@ -263,7 +355,7 @@ fn copy_back(volume: &VmVolume) -> Result<()> {
     }
     if let Some(first) = outcome.failed.first() {
         bail!(
-            "{} path(s) failed, first: {first} (kire tries again at the next start)",
+            "{} path(s) failed, first: {first} (`kire start` tries again, `kire rm` drops them)",
             outcome.failed.len()
         );
     }
@@ -275,7 +367,7 @@ fn copy_back(volume: &VmVolume) -> Result<()> {
 /// What a path held: the manifest records this for each path at copy-in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Snap {
-    /// 'f' regular file, 'd' directory, 'l' symlink.
+    /// 'f' regular file, 'd' directory, 'l' symlink; 'x' left out (manifest only).
     k: char,
     /// Permission bits (& 0o7777).
     m: u32,
@@ -300,6 +392,22 @@ struct ManifestLine {
     p: String,
     #[serde(flatten)]
     snap: Snap,
+}
+
+impl Snap {
+    /// Manifest marker of a path left out of the volume ('x').
+    fn excluded() -> Snap {
+        Snap {
+            k: 'x',
+            m: 0,
+            s: 0,
+            t: 0,
+            n: 0,
+            i: 0,
+            l: None,
+            h: None,
+        }
+    }
 }
 
 fn snap_of(path: &Path, meta: &fs::Metadata) -> Option<Snap> {
@@ -338,14 +446,13 @@ fn write_volume_disk(
     host: &Path,
     disk: &Path,
     manifest: Option<&Path>,
-    readonly: bool,
     skip: Option<&Path>,
 ) -> Result<()> {
     let file = File::create(disk).with_context(|| format!("creating {}", disk.display()))?;
     let mut builder = Builder::new(BufWriter::new(file));
     builder.follow_symlinks(false);
     // `./` first: the guest sets up the mount point from it (root, 0755, as
-    // the tmpfs had before), and the disk can't start with RETURN_MAGIC.
+    // the tmpfs had before), and the disk never starts with RETURN_MAGIC.
     let mut root = Header::new_gnu();
     root.as_old_mut().name[..2].copy_from_slice(b"./");
     root.set_entry_type(EntryType::Directory);
@@ -373,20 +480,12 @@ fn write_volume_disk(
             .map_err(|err| err.into_error())?
             .sync_all()?;
     }
-    let file = builder
+    // No padding (BFS has no sparse files: it would all be written); a tar
+    // is a whole number of 512-byte blocks, as a disk must be.
+    builder
         .into_inner()?
         .into_inner()
         .map_err(|err| err.into_error())?;
-    let used = file.metadata()?.len();
-    // BFS has no sparse files: every byte of padding is written to disk on
-    // Haiku, so read-only volumes get none; rw volumes get room for the
-    // folder to double (at least 64 MiB).
-    let slack = if readonly {
-        0
-    } else {
-        used.max(MIN_SLACK).div_ceil(MIB) * MIB
-    };
-    file.set_len(used.div_ceil(MIB) * MIB + slack)?;
     Ok(())
 }
 
@@ -410,6 +509,15 @@ fn pack_dir<W: Write>(
                 "kire: note: leaving kire's store ({}) out of the volume",
                 full.display()
             );
+            // Recorded so that copy-back never writes there either.
+            if let Some(lines) = lines {
+                let line = ManifestLine {
+                    p: hex::encode(rel.as_os_str().as_bytes()),
+                    snap: Snap::excluded(),
+                };
+                serde_json::to_writer(&mut *lines, &line)?;
+                lines.write_all(b"\n")?;
+            }
             continue;
         }
         let meta =
@@ -488,9 +596,11 @@ impl<R: Read> Read for Hashing<R> {
     }
 }
 
-fn load_manifest(path: &Path) -> Result<BTreeMap<PathBuf, Snap>> {
+/// The manifest: what was copied in, and the paths left out (kire's store).
+fn load_manifest(path: &Path) -> Result<(BTreeMap<PathBuf, Snap>, Vec<PathBuf>)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut out = BTreeMap::new();
+    let mut excluded = Vec::new();
     for line in BufReader::new(file).lines() {
         let line = line?;
         if line.is_empty() {
@@ -499,9 +609,13 @@ fn load_manifest(path: &Path) -> Result<BTreeMap<PathBuf, Snap>> {
         let line: ManifestLine =
             serde_json::from_str(&line).with_context(|| format!("reading {}", path.display()))?;
         let rel = PathBuf::from(OsStr::from_bytes(&hex::decode(&line.p)?));
-        out.insert(rel, line.snap);
+        if line.snap.k == 'x' {
+            excluded.push(rel);
+        } else {
+            out.insert(rel, line.snap);
+        }
     }
-    Ok(out)
+    Ok((out, excluded))
 }
 
 // ----- the guest's write-back -----
@@ -579,7 +693,7 @@ fn read_guest_tar(disk: &Path) -> Result<Option<Vec<GuestEntry>>> {
         let mut item = GuestEntry {
             rel: rel.clone(),
             kind: Kind::File,
-            mode: header.mode().unwrap_or(0o644) & 0o7777,
+            mode: header.mode().unwrap_or(0o644) & MODE_MASK,
             mtime: header.mtime().unwrap_or(0) as i64,
             size: 0,
             pos: 0,
@@ -761,20 +875,46 @@ fn same_bytes(full: &Path, data: &File, pos: u64, size: u64) -> bool {
     true
 }
 
-/// Paths an interrupted copy-back already started to change: they are ours
-/// to finish, not host-side edits.
+/// What a copy-back did, so that a retry can tell its own work from host
+/// edits made since. Each line: a path and the host's state after kire
+/// changed it (`s`, null: removed), or, before a rewrite in place, an intent
+/// (`i`). It is synced before each rewrite in place.
 struct Journal {
-    done: HashSet<PathBuf>,
+    /// Path -> state right after kire changed it (None: removed).
+    after: HashMap<PathBuf, Option<Snap>>,
+    /// Rewrites in place that were started.
+    intent: HashSet<PathBuf>,
     file: File,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JournalLine {
+    p: String,
+    #[serde(default)]
+    s: Option<Snap>,
+    #[serde(default)]
+    i: bool,
 }
 
 impl Journal {
     fn open(path: &Path) -> Result<Journal> {
-        let mut done = HashSet::new();
+        let mut after = HashMap::new();
+        let mut intent = HashSet::new();
         if let Ok(file) = File::open(path) {
             for line in BufReader::new(file).lines() {
-                if let Ok(bytes) = hex::decode(line?) {
-                    done.insert(PathBuf::from(OsStr::from_bytes(&bytes)));
+                // A torn last line (killed while writing it) is ignored.
+                let Ok(line) = serde_json::from_str::<JournalLine>(&line?) else {
+                    continue;
+                };
+                let Ok(bytes) = hex::decode(&line.p) else {
+                    continue;
+                };
+                let rel = PathBuf::from(OsStr::from_bytes(&bytes));
+                if line.i {
+                    intent.insert(rel);
+                } else {
+                    intent.remove(&rel);
+                    after.insert(rel, line.s);
                 }
             }
         }
@@ -783,20 +923,62 @@ impl Journal {
             .append(true)
             .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        Ok(Journal { done, file })
+        Ok(Journal {
+            after,
+            intent,
+            file,
+        })
     }
 
-    fn has(&self, rel: &Path) -> bool {
-        self.done.contains(rel)
+    /// The host still has exactly what kire left there.
+    fn ours(&self, rel: &Path, host: &Host) -> bool {
+        match (self.after.get(rel), host) {
+            (Some(None), Host::Missing) => true,
+            (Some(Some(snap)), Host::Present(s)) => host_unchanged(s, snap),
+            _ => false,
+        }
     }
 
-    fn note(&mut self, rel: &Path) -> io::Result<()> {
-        if self.done.insert(rel.to_path_buf()) {
-            let mut line = hex::encode(rel.as_os_str().as_bytes());
-            line.push('\n');
-            self.file.write_all(line.as_bytes())?;
+    /// A rewrite in place was started and never finished: the file may be
+    /// half written.
+    fn interrupted(&self, rel: &Path) -> bool {
+        self.intent.contains(rel)
+    }
+
+    fn write(&mut self, line: &JournalLine, sync: bool) -> io::Result<()> {
+        let mut text = serde_json::to_string(line).map_err(io::Error::other)?;
+        text.push('\n');
+        self.file.write_all(text.as_bytes())?;
+        if sync {
+            self.file.sync_data()?;
         }
         Ok(())
+    }
+
+    fn intend(&mut self, rel: &Path) -> io::Result<()> {
+        self.intent.insert(rel.to_path_buf());
+        let line = JournalLine {
+            p: hex::encode(rel.as_os_str().as_bytes()),
+            s: None,
+            i: true,
+        };
+        self.write(&line, true)
+    }
+
+    /// Record the host's state of `rel` now, after kire changed it.
+    fn done(&mut self, root: &Path, rel: &Path) -> io::Result<()> {
+        let snap = match host_state(root, rel) {
+            Host::Present(s) => Some(s),
+            _ => None,
+        };
+        self.intent.remove(rel);
+        self.after.insert(rel.to_path_buf(), snap.clone());
+        let line = JournalLine {
+            p: hex::encode(rel.as_os_str().as_bytes()),
+            s: snap,
+            i: false,
+        };
+        self.write(&line, false)
     }
 }
 
@@ -812,19 +994,24 @@ struct Applied {
 ///
 /// - a path the guest left as it was given is not touched;
 /// - a path the guest changed or created is written only if the host's copy
-///   is still what was copied in (or absent, for a new path); otherwise the
-///   host's version is kept and listed;
+///   is still what was copied in (or what an earlier, interrupted copy-back
+///   left there; or absent, for a new path); otherwise the host's version is
+///   kept and listed;
 /// - a path that was copied in and is gone in the guest is deleted only if
 ///   the host's copy is unchanged (folders only when empty);
-/// - paths created on the host during the run are never touched;
-/// - a changed regular file that is a regular file on the host too is
-///   rewritten in place (same inode: BFS attributes, xattrs and hard links
-///   survive); new files are written to a temp name and renamed.
+/// - paths created on the host during the run, and anything at or below a
+///   path left out at copy-in (kire's store), are never touched;
+/// - files and symlinks are replaced atomically (temp name + rename), except
+///   that a changed regular file is rewritten in place (same inode: BFS
+///   attributes and xattrs survive) when that can't fail half way for lack
+///   of space: it has one link and the new contents fit in what it has plus
+///   the free space. See `write_file`.
 fn apply_changes(
     root: &Path,
     data: &File,
     guest: &[GuestEntry],
     recorded: &BTreeMap<PathBuf, Snap>,
+    excluded: &[PathBuf],
     journal: &mut Journal,
 ) -> Result<Applied> {
     let mut out = Applied::default();
@@ -835,42 +1022,52 @@ fn apply_changes(
         if in_guest.contains(rel.as_path()) {
             continue;
         }
-        match host_state(root, rel) {
-            Host::Missing | Host::Blocked => {}
-            Host::Present(s) if journal.has(rel) || host_unchanged(&s, rec) => {
-                journal.note(rel)?;
-                let full = root.join(rel);
-                let result = if s.k == 'd' {
-                    fs::remove_dir(&full)
+        let host = host_state(root, rel);
+        let Host::Present(s) = &host else {
+            continue; // gone already, or its folder is
+        };
+        if !(host_unchanged(s, rec) || journal.ours(rel, &host)) {
+            out.kept.push((
+                rel.clone(),
+                if journal.interrupted(rel) {
+                    "kire was interrupted while rewriting it: check it"
                 } else {
-                    fs::remove_file(&full)
-                };
-                match result {
-                    Err(err) if s.k == 'd' && err.raw_os_error() == Some(libc::ENOTEMPTY) => out
-                        .kept
-                        .push((rel.clone(), "folder has files added on the host")),
-                    Err(err) => out
-                        .failed
-                        .push(format!("removing {}: {err}", full.display())),
-                    Ok(()) => {}
-                }
-            }
-            _ => out
+                    "deleted in the container, changed on the host"
+                },
+            ));
+            continue;
+        }
+        let full = root.join(rel);
+        let result = if s.k == 'd' {
+            fs::remove_dir(&full)
+        } else {
+            fs::remove_file(&full)
+        };
+        match result {
+            Err(err) if s.k == 'd' && err.raw_os_error() == Some(libc::ENOTEMPTY) => out
                 .kept
-                .push((rel.clone(), "deleted in the container, changed on the host")),
+                .push((rel.clone(), "folder has files added on the host")),
+            Err(err) => out
+                .failed
+                .push(format!("removing {}: {err}", full.display())),
+            Ok(()) => journal.done(root, rel)?,
         }
     }
 
     // Creations and changes, in tar order (folders before their contents).
     let mut dirs: Vec<(PathBuf, u32, Option<i64>)> = Vec::new();
     for g in guest {
+        if excluded.iter().any(|x| g.rel.starts_with(x)) {
+            out.kept
+                .push((g.rel.clone(), "left out of the volume (kire's store)"));
+            continue;
+        }
         let rec = recorded.get(&g.rel);
         if rec.is_some_and(|r| guest_unchanged(g, r, data)) {
             continue;
         }
         let full = root.join(&g.rel);
         let host = host_state(root, &g.rel);
-        let ours = journal.has(&g.rel);
         let go = match (&host, rec) {
             (Host::Blocked, _) => {
                 out.kept.push((
@@ -880,7 +1077,7 @@ fn apply_changes(
                 continue;
             }
             (Host::Present(s), _) if host_equals_guest(s, g, &full, data) => continue,
-            _ if ours => true,
+            _ if journal.ours(&g.rel, &host) => true,
             (Host::Missing, None) => true,
             (Host::Present(s), Some(r)) => host_unchanged(s, r),
             _ => false,
@@ -889,6 +1086,9 @@ fn apply_changes(
             out.kept.push((
                 g.rel.clone(),
                 match (&host, rec) {
+                    _ if journal.interrupted(&g.rel) => {
+                        "kire was interrupted while rewriting it: check it"
+                    }
                     (Host::Missing, _) => "deleted on the host",
                     (_, None) => "also created on the host",
                     _ => "changed on the host",
@@ -896,8 +1096,7 @@ fn apply_changes(
             ));
             continue;
         }
-        journal.note(&g.rel)?;
-        if let Err(err) = apply_one(&full, g, &host, data, &mut dirs) {
+        if let Err(err) = apply_one(root, &full, g, &host, data, &mut dirs, journal) {
             out.failed.push(format!("{}: {err}", full.display()));
         }
     }
@@ -920,89 +1119,146 @@ fn apply_changes(
                 }
                 Ok(())
             });
-        if let Err(err) = result {
-            out.failed.push(format!("{}: {err}", full.display()));
+        match result {
+            Ok(()) => journal.done(root, &rel)?,
+            Err(err) => out.failed.push(format!("{}: {err}", full.display())),
         }
     }
     Ok(out)
 }
 
-/// Remove what is at `full` so something else can be created there
-/// (folders only when empty).
-fn clear(full: &Path, host: &Host) -> io::Result<()> {
+/// Make room for a folder where the host has something else: an empty
+/// folder is removed; a file or symlink is removed only for a folder (the
+/// guest replaced it by one). Files and symlinks are otherwise replaced by
+/// rename, so a failure never leaves the path empty.
+fn remove_dir_if_any(full: &Path, host: &Host) -> io::Result<()> {
     match host {
-        Host::Missing => Ok(()),
         Host::Present(s) if s.k == 'd' => fs::remove_dir(full),
-        _ => fs::remove_file(full),
+        _ => Ok(()),
     }
 }
 
 fn apply_one(
+    root: &Path,
     full: &Path,
     g: &GuestEntry,
     host: &Host,
     data: &File,
     dirs: &mut Vec<(PathBuf, u32, Option<i64>)>,
+    journal: &mut Journal,
 ) -> io::Result<()> {
-    let rel = g.rel.clone();
+    let rel = g.rel.as_path();
     match g.kind {
         Kind::Dir => {
             let created = match host {
                 Host::Present(s) if s.k == 'd' => false,
                 _ => {
-                    clear(full, host)?;
+                    if !matches!(host, Host::Missing) {
+                        fs::remove_file(full)?;
+                        journal.done(root, rel)?;
+                    }
                     fs::create_dir(full)?;
                     fs::set_permissions(full, fs::Permissions::from_mode(0o700))?;
                     true
                 }
             };
-            dirs.push((rel, g.mode, created.then_some(g.mtime)));
+            journal.done(root, rel)?;
+            dirs.push((rel.to_path_buf(), g.mode, created.then_some(g.mtime)));
         }
         Kind::Symlink => {
-            clear(full, host)?;
+            remove_dir_if_any(full, host)?;
+            let tmp = temp_name(full);
             std::os::unix::fs::symlink(
                 OsStr::from_bytes(g.link.as_deref().unwrap_or_default()),
-                full,
+                &tmp,
             )?;
-            set_mtime_nofollow(full, g.mtime);
+            set_mtime_nofollow(&tmp, g.mtime);
+            if let Err(err) = fs::rename(&tmp, full) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            journal.done(root, rel)?;
         }
         Kind::File => {
-            if let Host::Present(s) = host {
-                if s.k == 'f' {
-                    match write_in_place(full, s.i, g, data) {
-                        // A read-only file we may not open for writing:
-                        // replace it instead.
-                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
-                        other => return other,
-                    }
-                }
-            }
-            clear(full, host)?;
-            write_new(full, g, data)?;
+            write_file(full, g, host, data, journal)?;
+            journal.done(root, rel)?;
         }
     }
     Ok(())
 }
 
-fn write_in_place(full: &Path, ino: u64, g: &GuestEntry, data: &File) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(full)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.ino() != ino {
-        return Err(io::Error::other("changed on the host while copying back"));
+/// Write a guest file to `full`. In place (same inode, so BFS attributes and
+/// xattrs stay) when the host has a regular file there with one link and the
+/// new contents fit without allocating more than the free space: then a
+/// failure half way can only come from an I/O error or a kill, and the
+/// journal's intent line makes a retry list the file instead of trusting
+/// it. Otherwise through a temp file and rename, which replaces the old
+/// file (or symlink) atomically but gives a new inode: a hard-linked file
+/// (nlink > 1, which BFS never has) stops sharing its contents with names
+/// outside the folder, and BFS attributes are not carried over. Not enough
+/// space even for that: an error, the host file untouched.
+fn write_file(
+    full: &Path,
+    g: &GuestEntry,
+    host: &Host,
+    data: &File,
+    journal: &mut Journal,
+) -> io::Result<()> {
+    if let Host::Present(expected) = host {
+        if expected.k == 'f' {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(full)
+            {
+                Ok(mut file) => {
+                    let meta = file.metadata()?;
+                    // Still what we decided on (another container or the
+                    // user may have written it since).
+                    if !snap_of(full, &meta).is_some_and(|now| host_unchanged(&now, expected)) {
+                        return Err(io::Error::other("changed on the host while copying back"));
+                    }
+                    let growth = g.size.saturating_sub(meta.len());
+                    if growth > free_space(&file)?.saturating_sub(MIB) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::StorageFull,
+                            "not enough free space to write it",
+                        ));
+                    }
+                    if meta.nlink() == 1 {
+                        journal.intend(&g.rel)?;
+                        copy_data(data, g, &mut file)?;
+                        file.set_len(g.size)?;
+                        file.set_permissions(fs::Permissions::from_mode(g.mode))?;
+                        set_mtime_fd(&file, g.mtime);
+                        return Ok(());
+                    }
+                }
+                // A read-only file we may not open for writing: replace it.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(err) => return Err(err),
+            }
+        }
     }
-    copy_data(data, g, &mut file)?;
-    file.set_len(g.size)?;
-    file.set_permissions(fs::Permissions::from_mode(g.mode))?;
-    set_mtime_fd(&file, g.mtime);
-    Ok(())
+    remove_dir_if_any(full, host)?;
+    write_new(full, g, data)
+}
+
+fn free_space(file: &File) -> io::Result<u64> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+fn temp_name(full: &Path) -> PathBuf {
+    let parent = full.parent().unwrap_or(Path::new("."));
+    parent.join(format!(".kire-tmp-{}", crate::util::random_hex(6)))
 }
 
 fn write_new(full: &Path, g: &GuestEntry, data: &File) -> io::Result<()> {
-    let parent = full.parent().unwrap_or(Path::new("."));
-    let tmp = parent.join(format!(".kire-tmp-{}", crate::util::random_hex(6)));
+    let tmp = temp_name(full);
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -1011,6 +1267,7 @@ fn write_new(full: &Path, g: &GuestEntry, data: &File) -> io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
         copy_data(data, g, &mut file)?;
+        file.sync_data()?;
         file.set_permissions(fs::Permissions::from_mode(g.mode))?;
         set_mtime_fd(&file, g.mtime);
         drop(file);
@@ -1091,10 +1348,10 @@ mod tests {
             .collect()
     }
 
-    /// Put a write-back holding `tar_bytes` at the start of `disk`, as the
-    /// guest does.
+    /// A write-back holding `tar_bytes`, as copied out of the guest's
+    /// output disk (`spool_returned` is tested on its own).
     fn write_back(disk: &Path, tar_bytes: &[u8]) {
-        let mut file = OpenOptions::new().write(true).open(disk).unwrap();
+        let mut file = File::create(disk.with_extension("ret")).unwrap();
         file.write_all(RETURN_MAGIC).unwrap();
         file.write_all(&(tar_bytes.len() as u64).to_le_bytes())
             .unwrap();
@@ -1251,17 +1508,31 @@ mod tests {
         assert!(names
             .iter()
             .any(|(n, k, _)| n == "link" && *k == EntryType::Symlink));
-        // Read-only: no slack (BFS would write it all), no manifest.
-        assert_eq!(fs::metadata(disk).unwrap().len(), MIB);
+        // No padding (BFS would write it all); read-only: no manifest, no
+        // output disk.
+        let tar_len = fs::metadata(disk).unwrap().len();
+        assert!(tar_len % 512 == 0 && tar_len < 16 * 1024, "{tar_len}");
         assert!(!vols[0].manifest().exists());
+        assert_eq!(vols[0].drives(), vec![(disk.clone(), "raw", true)]);
         finish_mounts(&work, &mounts, true).unwrap();
         assert!(!disk.exists());
 
-        // Read-write: room to grow and a manifest.
+        // Read-write: the same input disk (read-only), an empty qcow2 output
+        // disk on the next device, and a manifest.
         mounts[0].readonly = false;
         let vols = prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent")).unwrap();
-        assert_eq!(fs::metadata(&vols[0].disk).unwrap().len(), MIB + MIN_SLACK);
-        let recorded = load_manifest(&vols[0].manifest()).unwrap();
+        assert_eq!(fs::metadata(&vols[0].disk).unwrap().len(), tar_len);
+        let out = vols[0].out.clone().unwrap();
+        assert!(fs::metadata(&out).unwrap().len() < MIB);
+        assert_eq!(
+            vols[0].drives(),
+            vec![(vols[0].disk.clone(), "raw", true), (out, "qcow2", false)]
+        );
+        assert_eq!(
+            vols[0].config_entry(),
+            serde_json::json!({"dev":"vdc","out":"vdd","target":"/work","readonly":false})
+        );
+        let (recorded, _) = load_manifest(&vols[0].manifest()).unwrap();
         assert_eq!(recorded.len(), 4);
         assert_eq!(recorded[Path::new("sub/run.sh")].m, 0o755);
         assert_eq!(
@@ -1328,11 +1599,13 @@ mod tests {
                 Some(&b"attr"[..])
             );
         }
-        // The hard link is kept: the edit shows through both names.
-        assert_eq!(ino(&host.join("link1")), ino_link);
+        // A hard-linked file is replaced, not written through: its other
+        // names (maybe outside the folder) keep the old contents.
+        assert_eq!(fs::read(host.join("link1")).unwrap(), b"linked, edited");
+        assert_eq!(fs::read(host.join("link2")).unwrap(), b"linked");
         if linked {
+            assert_ne!(ino(&host.join("link1")), ino_link);
             assert_eq!(ino(&host.join("link2")), ino_link);
-            assert_eq!(fs::read(host.join("link2")).unwrap(), b"linked, edited");
         }
         assert_eq!(mode(&host.join("new.sh")), 0o755);
         assert_eq!(mode(&host.join("d")), 0o700);
@@ -1411,9 +1684,10 @@ mod tests {
             fs::write(g.join("c"), b"new").unwrap();
         });
         write_back(&s.disk, &tar);
-        let recorded = load_manifest(&s.disk.with_extension("manifest")).unwrap();
-        let guest = read_guest_tar(&s.disk).unwrap().unwrap();
-        let data = File::open(&s.disk).unwrap();
+        let (recorded, _) = load_manifest(&s.disk.with_extension("manifest")).unwrap();
+        let ret = s.disk.with_extension("ret");
+        let guest = read_guest_tar(&ret).unwrap().unwrap();
+        let data = File::open(&ret).unwrap();
         // A resumed copy-back without a journal: what is already applied is
         // recognized, not reported as a host-side change.
         let journal = s.work.join("j");
@@ -1422,6 +1696,7 @@ mod tests {
             &data,
             &guest,
             &recorded,
+            &[],
             &mut Journal::open(&journal).unwrap(),
         )
         .unwrap();
@@ -1435,6 +1710,7 @@ mod tests {
             &data,
             &guest,
             &recorded,
+            &[],
             &mut Journal::open(&journal).unwrap(),
         )
         .unwrap();
@@ -1448,23 +1724,256 @@ mod tests {
         fs::remove_dir_all(s.work.parent().unwrap()).ok();
     }
 
+    /// Run one copy-back by hand, as `copy_back` does, with a journal that
+    /// persists between calls.
+    fn apply_with(s: &Setup, host: &Path, guest: &[GuestEntry]) -> Applied {
+        let (recorded, excluded) = load_manifest(&s.disk.with_extension("manifest")).unwrap();
+        let data = File::open(s.disk.with_extension("ret")).unwrap();
+        let mut journal = Journal::open(&s.disk.with_extension("journal")).unwrap();
+        apply_changes(host, &data, guest, &recorded, &excluded, &mut journal).unwrap()
+    }
+
     #[test]
-    fn interrupted_copy_back_is_finished_at_the_next_start() {
-        let host = temp_dir("resume");
+    fn retry_finishes_the_rest_and_keeps_later_host_edits() {
+        let host = temp_dir("retry");
+        for name in ["a", "b", "c", "d"] {
+            fs::write(host.join(name), b"old").unwrap();
+        }
+        let s = setup(&host);
+        let tar = guest_run(&s, |g| {
+            for name in ["a", "b", "c"] {
+                fs::write(g.join(name), b"from the guest").unwrap();
+            }
+            fs::remove_file(g.join("d")).unwrap();
+        });
+        write_back(&s.disk, &tar);
+        let mut guest = read_guest_tar(&s.disk.with_extension("ret"))
+            .unwrap()
+            .unwrap();
+        // First attempt: `c` fails (its data can't be read).
+        let good_pos = guest[2].pos;
+        guest[2].pos = u64::MAX / 2;
+        let first = apply_with(&s, &host, &guest);
+        assert_eq!(first.failed.len(), 1, "{first:?}");
+        assert_eq!(
+            fs::read(host.join("c")).unwrap(),
+            b"old",
+            "failed path untouched"
+        );
+        assert!(!host.join("d").exists());
+        File::create(s.work.join(PENDING)).unwrap();
+        // Before the retry, the user edits what kire wrote, and recreates
+        // what kire deleted.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(host.join("a"), b"user edit").unwrap();
+        fs::write(host.join("d"), b"user again").unwrap();
+        guest[2].pos = good_pos;
+        let second = apply_with(&s, &host, &guest);
+        assert!(second.failed.is_empty(), "{second:?}");
+        assert_eq!(fs::read(host.join("a")).unwrap(), b"user edit");
+        assert_eq!(fs::read(host.join("b")).unwrap(), b"from the guest");
+        assert_eq!(fs::read(host.join("c")).unwrap(), b"from the guest");
+        assert_eq!(fs::read(host.join("d")).unwrap(), b"user again");
+        let kept: Vec<_> = second.kept.iter().map(|k| k.0.clone()).collect();
+        assert_eq!(kept, vec![PathBuf::from("d"), PathBuf::from("a")]);
+        fs::remove_dir_all(&host).ok();
+        fs::remove_dir_all(s.work.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn interrupted_rewrite_in_place_is_listed_not_trusted() {
+        let host = temp_dir("torn");
         fs::write(host.join("a"), b"old contents").unwrap();
         let s = setup(&host);
         let tar = guest_run(&s, |g| fs::write(g.join("a"), b"new").unwrap());
         write_back(&s.disk, &tar);
-        // Killed half way through writing `a`: journal written, file torn.
+        // Killed half way through rewriting `a` in place.
         File::create(s.work.join(PENDING)).unwrap();
         let mut journal = Journal::open(&s.disk.with_extension("journal")).unwrap();
-        journal.note(Path::new("a")).unwrap();
+        journal.intend(Path::new("a")).unwrap();
+        drop(journal);
         fs::write(host.join("a"), b"ne").unwrap();
+        // The next start retries: `a` is neither what was copied in nor what
+        // kire finished writing, so it is left for the user to check.
         prepare_volumes(&s.work, &s.mounts, 2, Path::new("/nonexistent")).unwrap();
-        assert_eq!(fs::read(host.join("a")).unwrap(), b"new");
+        assert_eq!(fs::read(host.join("a")).unwrap(), b"ne");
         assert!(!s.work.join(PENDING).exists());
         fs::remove_dir_all(&host).ok();
         fs::remove_dir_all(s.work.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_failed_write_never_loses_the_host_file() {
+        let host = temp_dir("nolose");
+        fs::write(host.join("ro"), b"old").unwrap();
+        fs::set_permissions(host.join("ro"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(host.join("rw"), b"old").unwrap();
+        fs::write(host.join("linked"), b"old").unwrap();
+        let outside = temp_dir("nolose-out");
+        let linked = fs::hard_link(host.join("linked"), outside.join("other-name")).is_ok();
+        let s = setup(&host);
+        let tar = guest_run(&s, |g| {
+            for name in ["ro", "rw", "linked"] {
+                fs::set_permissions(g.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+                fs::write(g.join(name), b"much longer new contents").unwrap();
+            }
+        });
+        write_back(&s.disk, &tar);
+        let mut guest = read_guest_tar(&s.disk.with_extension("ret"))
+            .unwrap()
+            .unwrap();
+        for g in guest.iter_mut() {
+            g.pos = u64::MAX / 2; // every data read fails
+        }
+        let out = apply_with(&s, &host, &guest);
+        assert_eq!(out.failed.len(), 3, "{out:?}");
+        // Read-only (replaced by rename) and hard-linked files are intact.
+        assert_eq!(fs::read(host.join("ro")).unwrap(), b"old");
+        assert_eq!(fs::read(host.join("linked")).unwrap(), b"old");
+        let leftovers: Vec<_> = names(&host)
+            .into_iter()
+            .filter(|n| n.starts_with(".kire-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // Done right, a hard link to a file outside the folder is not
+        // written through.
+        let guest = read_guest_tar(&s.disk.with_extension("ret"))
+            .unwrap()
+            .unwrap();
+        let _ = fs::remove_file(s.disk.with_extension("journal"));
+        let out = apply_with(&s, &host, &guest);
+        assert!(out.failed.is_empty(), "{out:?}");
+        assert_eq!(
+            fs::read(host.join("linked")).unwrap(),
+            b"much longer new contents"
+        );
+        if linked {
+            assert_eq!(fs::read(outside.join("other-name")).unwrap(), b"old");
+        }
+        fs::remove_dir_all(&host).ok();
+        fs::remove_dir_all(&outside).ok();
+        fs::remove_dir_all(s.work.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn in_place_write_checks_the_file_is_still_as_decided() {
+        let host = temp_dir("race");
+        fs::write(host.join("f"), b"old").unwrap();
+        let expected = match host_state(&host, Path::new("f")) {
+            Host::Present(s) => s,
+            other => panic!("{other:?}"),
+        };
+        // Another writer changes it after the decision.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(host.join("f"), b"other").unwrap();
+        let data = temp_dir("race-data").join("d");
+        fs::write(&data, b"new").unwrap();
+        let g = GuestEntry {
+            rel: "f".into(),
+            kind: Kind::File,
+            mode: 0o644,
+            mtime: 0,
+            size: 3,
+            pos: 0,
+            link: None,
+        };
+        let mut journal = Journal::open(&data.with_extension("j")).unwrap();
+        let err = write_file(
+            &host.join("f"),
+            &g,
+            &Host::Present(expected),
+            &File::open(&data).unwrap(),
+            &mut journal,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("changed on the host"), "{err}");
+        assert_eq!(fs::read(host.join("f")).unwrap(), b"other");
+        fs::remove_dir_all(&host).ok();
+        fs::remove_dir_all(data.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn no_setuid_onto_the_host_and_nothing_into_the_store() {
+        let home = temp_dir("suid");
+        let store = home.join("store");
+        let work = store.join("containers/c1/vol");
+        fs::create_dir_all(&work).unwrap();
+        let mounts = vec![MountSpec {
+            source: home.to_string_lossy().to_string(),
+            target: "/root".into(),
+            readonly: false,
+        }];
+        let vols = prepare_volumes(&work, &mounts, 2, &store).unwrap();
+        let mut tar = Vec::new();
+        raw_entry(&mut tar, b"tool", EntryType::Regular, 0o4755, b"x", b"");
+        raw_entry(&mut tar, b"store/", EntryType::Directory, 0o755, b"", b"");
+        raw_entry(
+            &mut tar,
+            b"store/blobs/",
+            EntryType::Directory,
+            0o755,
+            b"",
+            b"",
+        );
+        raw_entry(
+            &mut tar,
+            b"store/blobs/planted",
+            EntryType::Regular,
+            0o644,
+            b"evil",
+            b"",
+        );
+        tar.extend_from_slice(&[0u8; 1024]);
+        write_back(&vols[0].disk, &tar);
+        finish_mounts(&work, &mounts, true).unwrap();
+        assert_eq!(mode(&home.join("tool")), 0o755);
+        assert!(!store.join("blobs").exists());
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn spools_the_write_back_out_of_the_qcow2_disk() {
+        let dir = temp_dir("spool");
+        let mut bytes = RETURN_MAGIC.to_vec();
+        let mut tar = Vec::new();
+        raw_entry(&mut tar, b"f", EntryType::Regular, 0o644, b"hello", b"");
+        tar.extend_from_slice(&[0u8; 1024]);
+        bytes.extend_from_slice(&(tar.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&tar);
+        // A fresh output disk (never written) has no write-back.
+        let out = dir.join("out.qcow2");
+        crate::vm::create_qcow2(&out, OUT_DISK_SIZE, None).unwrap();
+        assert!(!spool_returned(&out, &dir.join("x.ret")).unwrap());
+        // What QEMU does when the guest writes the first cluster: an L2
+        // table and a data cluster at the end, pointed to by L1[0].
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out)
+            .unwrap();
+        let mut header = [0u8; 48];
+        file.read_exact(&mut header).unwrap();
+        let cluster_bits = u32::from_be_bytes(header[20..24].try_into().unwrap());
+        let cluster = 1u64 << cluster_bits;
+        let l1_offset = u64::from_be_bytes(header[40..48].try_into().unwrap());
+        let end = file.metadata().unwrap().len().div_ceil(cluster) * cluster;
+        let (l2, data) = (end, end + cluster);
+        let copied = 1u64 << 63;
+        file.write_all_at(&(l2 | copied).to_be_bytes(), l1_offset)
+            .unwrap();
+        let mut l2_table = vec![0u8; cluster as usize];
+        l2_table[..8].copy_from_slice(&(data | copied).to_be_bytes());
+        file.write_all_at(&l2_table, l2).unwrap();
+        let mut data_cluster = bytes.clone();
+        data_cluster.resize(cluster as usize, 0);
+        file.write_all_at(&data_cluster, data).unwrap();
+        drop(file);
+        let ret = dir.join("vol0.ret");
+        assert!(spool_returned(&out, &ret).unwrap());
+        assert_eq!(fs::read(&ret).unwrap(), bytes);
+        let guest = read_guest_tar(&ret).unwrap().unwrap();
+        assert_eq!(guest[0].rel, Path::new("f"));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
