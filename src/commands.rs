@@ -19,6 +19,7 @@ use crate::registry::RegistryClient;
 use crate::rootfs;
 use crate::store::{ImageRecord, Store};
 use crate::util;
+use crate::vm;
 
 struct Cleanup(PathBuf);
 
@@ -316,6 +317,19 @@ pub fn tag(store: &Store, source: &str, target: &str) -> Result<()> {
 pub fn rmi(store: &Store, targets: &[String], force: bool) -> Result<()> {
     for target in targets {
         let record = store.resolve_image(target)?;
+        if vm::is_linux_image(&record.config) {
+            // Linux containers' disks are backed by the image's disk.
+            if let Some((_, state)) = container::list_states(store)?
+                .into_iter()
+                .find(|(_, state)| state.is_vm() && state.image_digest == record.digest)
+            {
+                bail!(
+                    "image {} is used by container {}; remove the container first",
+                    record.short_digest(),
+                    state.name
+                );
+            }
+        }
         let tags = store.tags_for(&record.digest)?;
         let matching_tag = tags.iter().find(|tag| tag.as_str() == target);
         if !force && tags.len() > 1 {
@@ -345,6 +359,7 @@ pub struct RunCommand {
     pub entrypoint: Option<String>,
     pub volumes: Vec<String>,
     pub allow_foreign: bool,
+    pub vm: crate::vm::VmOptions,
     pub image: String,
     pub command: Vec<String>,
     pub create_only: bool,
@@ -370,6 +385,7 @@ pub fn run(store: &Store, args: RunCommand) -> Result<i32> {
         mounts,
         auto_remove: args.rm,
         allow_foreign: args.allow_foreign,
+        vm: args.vm,
     };
     let state = container::create_container(store, &image, &options)?;
     if args.create_only {
@@ -514,12 +530,23 @@ pub fn exec(
     env: Vec<String>,
     workdir: Option<String>,
     user: Option<String>,
+    interactive: bool,
+    tty: bool,
 ) -> Result<i32> {
     if command.is_empty() {
         bail!("exec requires a command");
     }
     let env = parse_env(&env, &[])?;
-    container::exec_container(store, container_id, command, env, workdir, user)
+    container::exec_container(
+        store,
+        container_id,
+        command,
+        env,
+        workdir,
+        user,
+        interactive,
+        tty,
+    )
 }
 
 pub fn logs(store: &Store, container_id: &str, follow: bool) -> Result<()> {
@@ -600,6 +627,9 @@ pub fn import(store: &Store, file: &Path, reference: &str) -> Result<()> {
 
 pub fn export(store: &Store, reference: &str, file: &Path, gzip: bool) -> Result<()> {
     let image = store.resolve_image(reference)?;
+    if crate::store::is_vm_image(&image.config) {
+        bail!("export of Linux images is not supported (their files live in a VM disk); use `kire save`");
+    }
     let rootfs_dir = store.image_rootfs(&image.digest)?;
     let temp = store
         .tmp_dir()
@@ -699,11 +729,15 @@ pub fn load(store: &Store, input: &Path, tag: Option<String>) -> Result<()> {
     store.put_blob_bytes(digest, &manifest_bytes)?;
 
     let rootfs_staging = staging.join("rootfs");
+    // Linux layers are unpacked by the VM, never on the host.
+    let unpack = !crate::store::is_vm_image(&config);
     let mut size = config_bytes.len() as u64;
     for layer_desc in &manifest.layers {
         let blob = store.blob_path(&layer_desc.digest)?;
         size += fs::metadata(&blob).map(|m| m.len()).unwrap_or(layer_desc.size);
-        layer::apply_layer(&rootfs_staging, &blob, &layer_desc.media_type)?;
+        if unpack {
+            layer::apply_layer(&rootfs_staging, &blob, &layer_desc.media_type)?;
+        }
     }
     let record = ImageRecord {
         digest: digest.to_string(),
@@ -718,7 +752,12 @@ pub fn load(store: &Store, input: &Path, tag: Option<String>) -> Result<()> {
         created: util::now_rfc3339(),
         size,
     };
-    store.save_image(&record, &manifest_bytes, &config_bytes, Some(&rootfs_staging))?;
+    store.save_image(
+        &record,
+        &manifest_bytes,
+        &config_bytes,
+        unpack.then_some(rootfs_staging.as_path()),
+    )?;
     let tag = tag.unwrap_or_else(|| format!("loaded:{}", record.short_digest()));
     let tag = ImageReference::parse(&tag)?.canonical_name();
     store.upsert_tag(&tag, &record.digest)?;
@@ -756,6 +795,50 @@ pub fn info(store: &Store) -> Result<()> {
         "  Isolation:    chroot (native Haiku), bindfs /dev ({dev_filter}), \
          no namespaces or cgroups"
     );
+    match vm::Arch::host() {
+        Some(arch) => {
+            let kit = match vm::local_kit(store, arch) {
+                Ok(Some(kit)) => format!("{} ({})", kit.version, kit.dir.display()),
+                Ok(None) => format!("{} (not downloaded; kire vm fetch)", vm::VMKIT_VERSION),
+                Err(err) => format!("{err:#}"),
+            };
+            let qemu = vm::find_qemu(arch)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("qemu-system-{} not found", arch.qemu_name()));
+            println!("  Linux images: in a VM per container (linux/{})", arch.oci_name());
+            println!("  VM kit:       {kit}");
+            println!("  Accelerator:  {}", vm::detect_accel(arch).name());
+            println!("  QEMU:         {qemu}");
+        }
+        None => println!("  Linux images: unsupported on this architecture"),
+    }
+    Ok(())
+}
+
+pub fn vm_fetch(store: &Store) -> Result<()> {
+    let arch = vm::Arch::host().context("Linux images need an x86_64 or aarch64 host")?;
+    let kit = vm::fetch_kit(store, arch)?;
+    println!("VM kit {} in {}", kit.version, kit.dir.display());
+    Ok(())
+}
+
+pub fn vm_prune(store: &Store) -> Result<()> {
+    let in_use: std::collections::BTreeSet<String> = container::list_states(store)?
+        .into_iter()
+        .filter(|(_, state)| state.is_vm())
+        .map(|(_, state)| state.image_digest)
+        .collect();
+    let mut freed = 0u64;
+    for image in store.list_images()? {
+        let disk = vm::image_disk_path(store, &image.digest)?;
+        if !disk.is_file() || in_use.contains(&image.digest) {
+            continue;
+        }
+        freed += fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
+        fs::remove_file(&disk).with_context(|| format!("removing {}", disk.display()))?;
+        println!("deleted disk of {}", image.short_digest());
+    }
+    println!("freed {}", util::human_size(freed));
     Ok(())
 }
 
