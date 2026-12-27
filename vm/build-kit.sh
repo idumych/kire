@@ -178,6 +178,7 @@ if [ ! -f "$BIN/kernel" ]; then
     KO=$WORK/linux-build
     mkdir -p "$KO" "$WORK/tools"
     if ! command -v bc >/dev/null; then
+        [ -z "$CROSS_COMPILE" ] || { echo "the kernel build needs bc" >&2; exit 1; }
         ln -sf "$BIN/busybox" "$WORK/tools/bc"
         export PATH="$WORK/tools:$PATH"
     fi
@@ -216,6 +217,10 @@ if [ -n "${KIRE_INIT:-}" ]; then
     INIT=$KIRE_INIT
 else
     log "guest init (cargo, $ARCH-unknown-linux-musl)"
+    if [ -n "$CROSS_COMPILE" ]; then
+        tv=CARGO_TARGET_$(echo "$ARCH" | tr a-z A-Z)_UNKNOWN_LINUX_MUSL_LINKER
+        export "$tv=${!tv:-${CROSS_COMPILE}gcc}"
+    fi
     INIT=$(cd "$VM/init" &&
         CARGO_TARGET_DIR="$WORK/cargo" cargo build --release --locked \
             --target "$ARCH-unknown-linux-musl" --message-format=json-render-diagnostics |

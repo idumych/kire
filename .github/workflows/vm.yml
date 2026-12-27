@@ -51,6 +51,14 @@ jobs:
       - name: Build the kit
         run: vm/build-kit.sh ${{ matrix.arch }}
 
+      - name: Test the kit in QEMU
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-utils \
+            ${{ matrix.arch == 'x86_64' && 'qemu-system-x86' || 'qemu-system-arm ipxe-qemu' }}
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+          b=build/vmkit-${{ matrix.arch }}/bin
+          vm/test-kit.sh ${{ matrix.arch }} $b/kernel $b/busybox $b/mke2fs
+
       - uses: actions/upload-artifact@v4
         with:
           name: vmkit-${{ matrix.arch }}
