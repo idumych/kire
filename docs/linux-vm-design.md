@@ -142,6 +142,32 @@ OCI layer tar** (overlay whiteouts → `.wh.` files, opaque dirs →
 Host reads it, gzips it, computes digests, and applies it to make the next
 build disk (unpack mode, incremental: vda backing = previous disk, one layer).
 
+### Volumes (`-v`) on the disk
+
+Each volume is a raw disk (`vdc`… after any other disks, in `-v` order).
+In: the host folder as a plain tar at byte 0, zero-padded; size = tar
+rounded up to 1 MiB + max(tar, 64 MiB). Out (rw volumes, after the command
+and all its processes ended, before `exit`): at byte 0 `KIREVOL1`, u64 LE
+length N, N bytes of uncompressed tar (relative names). The host syncs it
+into the folder after QEMU exits (`src/vmvol.rs`): creates, overwrites,
+deletes; refuses absolute or `..` names; never writes through a symlink.
+No `KIREVOL1` => the folder is left untouched with a warning.
+
+### `kire build` on the host (`src/build.rs`, `src/vmbuild.rs`)
+
+- COPY/ADD never need a VM: the layer tar is made from the build context.
+  Docker's destination rules (existing directory without a trailing `/`,
+  symlinked parents such as `/bin -> usr/bin`, parents keeping the image's
+  mode/owner, `--chown` names from the image's /etc/passwd and /etc/group)
+  are resolved against an index of the image built from the layer tars'
+  headers (whiteouts applied); no layer is unpacked.
+- RUN: the build disk (base `linux.qcow2`, then incremental unpack-mode
+  disks, one per run of new layers) gets a fresh qcow2 on top as vda;
+  vdc = raw output of `KIRE_BUILD_LAYER_MAX` (default 1 GiB) + 8 bytes;
+  vdd = blank qcow2 scratch. A step whose layer has no entries is recorded
+  as an empty-layer history entry.
+- ADD does not fetch URLs or unpack local archives (same as for Haiku).
+
 ## Channels (virtio-serial)
 
 One `virtio-serial-pci` (`-device virtio-serial-device` on aarch64 virt with
