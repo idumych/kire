@@ -25,7 +25,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/kire-test.XXXXXX")
 LOG=$WORK/log
 pass=0 fail=0 skip=0 failed=""
 
-kire() { timeout "$TO" "$K" "$@"; }
+kire() { timeout -s KILL "$TO" "$K" "$@"; }
 
 want() { # want NAME ONLY-IF-SELECTED
 	[ -z "${T_ONLY:-}" ] && return 0
@@ -71,6 +71,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ "${1:-}" = --tty ]; then
+	TO=${T_TIMEOUT:-90}
 	# kire run -it: the command must see a terminal, and its size.
 	if [ -t 0 ] && [ -t 1 ]; then
 		check tty.isatty "tty-yes" kire run --rm -it "$ALPINE" sh -c '[ -t 0 ] && [ -t 1 ] && echo tty-yes'
