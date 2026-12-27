@@ -15,8 +15,19 @@ const ROOT: &str = "/newroot";
 pub fn unpack(cfg: &Value) -> R<()> {
     // A fresh disk gets a filesystem; a disk backed by a previous build
     // step already has one and just gets more layers.
-    if !vm::has_ext4("/dev/vda")? {
-        vm::mke2fs("/dev/vda")?;
+    // "mkfs": true formats, false never does (vda must already hold the
+    // previous build step's filesystem); absent: format only a blank disk.
+    let has_fs = vm::has_ext4("/dev/vda")?;
+    match cfg.get("mkfs").and_then(Value::as_bool) {
+        Some(true) => vm::mke2fs("/dev/vda")?,
+        Some(false) if !has_fs => {
+            return Err(Fail::other(
+                "mkfs is false but /dev/vda has no ext4 filesystem",
+            ))
+        }
+        Some(false) => {}
+        None if !has_fs => vm::mke2fs("/dev/vda")?,
+        None => {}
     }
     fs::create_dir_all(ROOT)?;
     sys::mount("/dev/vda", Path::new(ROOT), "ext4", 0, "noinit_itable")?;

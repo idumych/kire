@@ -18,7 +18,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -148,9 +148,17 @@ fn spawn(s: &Spec, hostname: &str) -> R<Child> {
     } else {
         s.cwd.clone()
     };
-    let host_cwd = root.join(cwd.trim_start_matches('/'));
-    if fs::symlink_metadata(&host_cwd).is_err() {
-        let _ = fs::create_dir_all(&host_cwd);
+    // A missing cwd (WORKDIR) is created owned by the user it runs as, as
+    // BuildKit does, so `USER x` + `WORKDIR /w` leaves /w writable by x.
+    let mut p = root.to_path_buf();
+    for part in cwd.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        p.push(part);
+        if fs::symlink_metadata(&p).is_err() {
+            if fs::create_dir(&p).is_err() {
+                break;
+            }
+            let _ = sys::lchown(&p, user.uid, user.gid);
+        }
     }
 
     let root_c = sys::cpath(root)?;
@@ -284,12 +292,42 @@ impl Sink {
     }
 }
 
+/// Not yet / EOF without a byte count / EOF after N bytes (stored N+2).
+const EOF_NONE: u64 = 0;
+const EOF_DRAIN: u64 = 1;
+
 /// kire.stdin → the command. Reads on a port return 0 while kire is not
-/// connected, so EOF only comes as {"t":"stdin_eof"} on ctl; after it, the
-/// port is drained until it has been quiet for 100 ms.
-fn stdin_relay(mut port: File, mut sink: Sink, eof: Arc<AtomicBool>) {
+/// connected, so EOF only comes as {"t":"stdin_eof","bytes":N} on ctl:
+/// then exactly N bytes (counted from the start) are forwarded before the
+/// command's stdin is closed. Without "bytes", the port is drained until
+/// it has been quiet for 100 ms.
+fn stdin_relay(mut port: File, mut sink: Sink, eof: Arc<AtomicU64>) {
     let mut buf = vec![0u8; 32 * 1024];
+    let mut total: u64 = 0;
+    let mut last_data = Instant::now();
+    // With a byte count, bytes that never come (QEMU drops what the host
+    // writes before init opened the port) must not hang the command:
+    // give up after 2 s without data.
+    let done = |total: u64, quiet: bool, last: Instant| match eof.load(Ordering::SeqCst) {
+        EOF_NONE => false,
+        EOF_DRAIN => quiet,
+        n if total >= n - 2 => true,
+        n => {
+            let stuck = quiet && last.elapsed() > Duration::from_secs(2);
+            if stuck {
+                vm::log(&format!(
+                    "stdin: {} of {} bytes arrived; closing stdin",
+                    total,
+                    n - 2
+                ));
+            }
+            stuck
+        }
+    };
     loop {
+        if done(total, false, last_data) {
+            break;
+        }
         let mut pfd = libc::pollfd {
             fd: port.as_raw_fd(),
             events: libc::POLLIN,
@@ -301,13 +339,15 @@ fn stdin_relay(mut port: File, mut sink: Sink, eof: Arc<AtomicBool>) {
                 Ok(0) => {}
                 Ok(n) => {
                     let _ = sink.file().write_all(&buf[..n]);
+                    total += n as u64;
+                    last_data = Instant::now();
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {}
             }
         }
-        if eof.load(Ordering::SeqCst) {
+        if done(total, true, last_data) {
             break;
         }
         if n > 0 {
@@ -334,7 +374,7 @@ struct Shared {
     state: Mutex<State>,
     main_pid: i32,
     master: Option<File>,
-    stdin_eof: Arc<AtomicBool>,
+    stdin_eof: Arc<AtomicU64>,
     spec: Spec,
     hostname: String,
 }
@@ -433,7 +473,13 @@ fn start_exec(sh: &Shared, msg: &Value) {
 
 fn handle_ctl(sh: &Shared, msg: &Value) {
     match msg.str_of("t") {
-        "stdin_eof" => sh.stdin_eof.store(true, Ordering::SeqCst),
+        "stdin_eof" => sh.stdin_eof.store(
+            match msg.i64_of("bytes") {
+                Some(n) if n >= 0 => n as u64 + 2,
+                _ => EOF_DRAIN,
+            },
+            Ordering::SeqCst,
+        ),
         "signal" => kill_group(sh.main_pid, msg.i64_of("sig").unwrap_or(15) as i32),
         "resize" => {
             if let Some(m) = &sh.master {
@@ -763,6 +809,7 @@ fn write_back_volumes(vols: &[Volume]) {
         let opt = PackOptions {
             overlay: false,
             skip_if_empty: HashSet::new(),
+            lower: None,
         };
         let r = tar_to_dev(&v.path, &v.dev, &opt, 16, u64::MAX, |n| {
             let mut h = b"KIREVOL1".to_vec();
@@ -786,7 +833,13 @@ fn write_back_volumes(vols: &[Volume]) {
     }
 }
 
-pub fn container(cfg: &Value, build: bool, ctl: File) -> R<()> {
+pub fn container(cfg: &Value, build: bool, ports: vm::Ports) -> R<()> {
+    let vm::Ports {
+        ctl,
+        stdout: stdout_port,
+        stderr: stderr_port,
+        stdin: stdin_port,
+    } = ports;
     let root = Path::new(ROOT);
     fs::create_dir_all(root)?;
     let mut stubs: HashSet<Vec<u8>> = HashSet::new();
@@ -818,9 +871,6 @@ pub fn container(cfg: &Value, build: bool, ctl: File) -> R<()> {
     let vols = setup_volumes(root, cfg, &mut stubs)?;
 
     let spec = Spec::from(cfg);
-    let stdout_port = vm::find_port("kire.stdout", Duration::from_secs(5))?;
-    let stderr_port = vm::find_port("kire.stderr", Duration::from_secs(5))?;
-    let stdin_port = vm::find_port("kire.stdin", Duration::from_secs(5))?;
 
     let child = spawn(&spec, &hostname)?;
     vm::send(&obj(&[("t", "started".into()), ("pid", child.pid.into())]));
@@ -828,7 +878,7 @@ pub fn container(cfg: &Value, build: bool, ctl: File) -> R<()> {
     // Relays for the main command; each says when it is done.
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let mut relays = 0;
-    let stdin_eof = Arc::new(AtomicBool::new(false));
+    let stdin_eof = Arc::new(AtomicU64::new(EOF_NONE));
     let mut out_src = Vec::new();
     let mut stdin_sink = None;
     if let Some(m) = &child.master {
@@ -890,6 +940,7 @@ pub fn container(cfg: &Value, build: bool, ctl: File) -> R<()> {
         let opt = PackOptions {
             overlay: true,
             skip_if_empty: stubs,
+            lower: Some(PathBuf::from("/lower")),
         };
         let n = tar_to_dev(Path::new("/scratch/upper"), &layer_dev, &opt, 8, max, |n| {
             n.to_le_bytes().to_vec()

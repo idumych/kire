@@ -12,7 +12,6 @@ mod users;
 mod vm;
 
 use json::obj;
-use std::time::Duration;
 
 fn main() {
     if std::process::id() != 1 {
@@ -24,21 +23,19 @@ fn main() {
         vm::shutdown();
     }));
     vm::early_setup();
-    let ctl = match vm::find_port("kire.ctl", Duration::from_secs(10)) {
-        Ok(f) => f,
+    let ports = match vm::open_ports() {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("kire-init: {}", e);
             vm::shutdown();
         }
     };
-    let reader = ctl.try_clone().expect("dup ctl");
-    vm::set_ctl(ctl);
     let result = vm::read_config().and_then(|cfg| {
         vm::send(&obj(&[("t", "ready".into())]));
         match cfg.str_of("mode") {
             "unpack" => unpack::unpack(&cfg),
-            "run" => container::container(&cfg, false, reader),
-            "build" => container::container(&cfg, true, reader),
+            "run" => container::container(&cfg, false, ports),
+            "build" => container::container(&cfg, true, ports),
             m => Err(vm::Fail::other(format!("unknown mode {:?}", m))),
         }
     });

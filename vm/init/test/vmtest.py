@@ -348,6 +348,22 @@ def test_unpack():
     log("   unpack took %.1fs" % (time.time() - t))
 
 
+def test_unpack_nomkfs():
+    """mkfs:false never formats: a blank vda is an error."""
+    blank = os.path.join(ARGS.work, "blank.img")
+    if os.path.exists(blank):
+        os.unlink(blank)
+    make_disk(blank, 1 << 30)
+    path, media = fetch_alpine().split("\n")
+    vm = VM("nomkfs", {"mode": "unpack", "mkfs": False, "layers": [{"dev": "vdc", "media_type": media}]},
+            [(blank, disk_fmt(), False), (path, "raw", True)], network=False)
+    m = vm.wait_type("done")
+    vm.finish()
+    expect(m["t"] == "error" and "mkfs" in m["msg"], "mkfs:false: %r" % m, vm)
+    with open(blank, "rb") as f:
+        expect(f.read(4096) == bytes(4096), "blank disk was written")
+
+
 def test_basic():
     vm = run("basic", ["/bin/sh", "-c", "echo hi; echo err >&2; exit 3"])
     code = exit_code(vm)
@@ -447,6 +463,62 @@ def test_stdin():
     code = exit_code(vm)
     vm.finish()
     expect(code == 0 and vm.out["stdout"] == b"line1\nline2\ndone\n", "stdin: %r" % vm.out["stdout"], vm)
+
+
+def test_stdin_bytes():
+    """Write stdin right after ready (before started), big, with a byte
+    count on stdin_eof: every byte must arrive."""
+    data = b"".join(b"%d\n" % i for i in range(1, 100001))
+    vm = run("stdinbytes", ["wc", "-l"], stdin=True)
+    vm.wait_type("ready")
+    vm.stdin(data)
+    vm.send(t="stdin_eof", bytes=len(data))
+    code = exit_code(vm)
+    vm.finish()
+    expect(code == 0 and vm.out["stdout"].strip() == b"100000", "wc: %r" % vm.out, vm)
+    vm = run("stdinsmall", ["cat"], stdin=True)
+    vm.wait_type("ready")
+    vm.stdin(b"piped\n")
+    vm.send(t="stdin_eof", bytes=6)
+    exit_code(vm)
+    vm.finish()
+    expect(vm.out["stdout"] == b"piped\n", "cat: %r" % vm.out, vm)
+
+
+def test_build_noop_and_workdir():
+    """RUN true → empty layer; a missing cwd is created owned by the user."""
+    for name, argv, user, cwd in [("noop", ["true"], "", "/"),
+                                  ("wd", ["/bin/sh", "-c", "touch f && stat -c '%U %a' . && pwd"],
+                                   "nobody", "/home/nobody/work")]:
+        layer = os.path.join(ARGS.work, "layer-%s.raw" % name)
+        scratch = os.path.join(ARGS.work, "scratch-%s.disk" % name)
+        for p in (layer, scratch):
+            if os.path.exists(p):
+                os.unlink(p)
+        with open(layer, "wb") as f:
+            f.truncate(64 << 20)
+        sfmt = make_disk(scratch, 8 << 30)
+        lower = container_disk("build-" + name)
+        cfg = run_cfg(argv, mode="build", user=user, cwd=cwd, layer_dev="vdc",
+                      layer_max=64 << 20, scratch_dev="vdd")
+        vm = VM("build-" + name, cfg, [(lower, disk_fmt(), False), (layer, "raw", False),
+                                       (scratch, sfmt, False)])
+        code = exit_code(vm)
+        vm.wait_type("done")
+        vm.finish()
+        expect(code == 0, "build %s: %r %r" % (name, code, vm.out), vm)
+        with open(layer, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            data = f.read(n)
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            members = {m.name: m for m in t.getmembers()}
+        if name == "noop":
+            expect(members == {}, "RUN true layer not empty: %r" % list(members))
+        else:
+            expect(vm.out["stdout"] == b"nobody 755\n/home/nobody/work\n", "workdir: %r" % vm.out, vm)
+            w = members.get("home/nobody/work")
+            expect(w is not None and w.uid == 65534 and "home/nobody/work/f" in members,
+                   "workdir layer: %r" % {k: (m.uid, m.gid) for k, m in members.items()})
 
 
 def test_tty_input():
@@ -664,8 +736,8 @@ def test_orphans():
     expect(code == 4 and vm.out["stdout"] == b"started\n", "orphans: %r %r" % (code, vm.out), vm)
 
 
-TESTS = ["unpack", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
-         "stdin", "exec_and_signal", "volumes", "build", "persist", "orphans", "python_image", "debian_image"]
+TESTS = ["unpack", "unpack_nomkfs", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
+         "stdin", "stdin_bytes", "exec_and_signal", "build_noop_and_workdir", "volumes", "build", "persist", "orphans", "python_image", "debian_image"]
 
 
 def main():
