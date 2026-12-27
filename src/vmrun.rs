@@ -38,6 +38,7 @@ pub fn create(
     dir: &Path,
 ) -> Result<ContainerState> {
     let arch = vm::linux_image_arch(&image.config)?;
+    crate::vmvol::require_readonly(&options.mounts)?;
     let settings_in = &options.vm;
     let network = settings_in.network.clone().unwrap_or_else(|| "user".into());
     if network != "user" && network != "none" {
@@ -451,7 +452,7 @@ pub fn run_dir(store: &Store, id: &str) -> PathBuf {
 
 /// `<container>/run.lock` is held by the process that runs a Linux
 /// container (the supervisor, or a foreground `kire run`) from start until
-/// it has saved the final state, volume copy-back included. For stop and rm:
+/// it has saved the final state. For stop and rm:
 /// never creates the file (a `--rm` supervisor may be deleting the
 /// directory); Missing means the container never ran or is gone.
 pub fn lock_container(dir: &Path) -> Result<vm::TryLock> {
@@ -461,7 +462,7 @@ pub fn lock_container(dir: &Path) -> Result<vm::TryLock> {
 /// Take the run lock to start the container, with an error if it is in use.
 pub fn claim_container(dir: &Path, name: &str) -> Result<vm::FileLock> {
     vm::FileLock::try_exclusive(&dir.join("run.lock"))?.with_context(|| {
-        format!("container {name} is running or still writing its volumes back; stop it first")
+        format!("container {name} is running or still shutting down; stop it first")
     })
 }
 
@@ -541,21 +542,11 @@ pub fn supervise(store: &Store, dir: &Path, mut state: ContainerState) -> Result
     Ok(code)
 }
 
-/// `--rm`, unless the container dir holds the only copy of volume changes
-/// that could not be copied back.
+/// `--rm`.
 fn auto_remove(dir: &Path, state: &ContainerState) {
-    if !state.auto_remove {
-        return;
+    if state.auto_remove {
+        let _ = fs::remove_dir_all(dir);
     }
-    if crate::vmvol::copyback_pending(&dir.join("vol")) {
-        eprintln!(
-            "kire: kept container {name}: some of its volume changes were not copied back; \
-             `kire start {name}` tries again, `kire rm {name}` drops them",
-            name = state.name
-        );
-        return;
-    }
-    let _ = fs::remove_dir_all(dir);
 }
 
 fn run_container(
@@ -662,13 +653,8 @@ fn run_container_inner(
         container::save_state(dir, &s)
     });
     *state = state_cell.into_inner().unwrap();
-    // Copy rw volumes back only if the guest said `exit`: it sends that after
-    // writing them back and syncing. A failed copy-back is only warned about
-    // (it is retried at the next start); the exit code stays the command's.
-    let guest_exited = matches!(outcome, Ok(Outcome::Exit(_)));
-    if let Err(err) = finish_volume_drives(dir, &state.mounts, guest_exited) {
-        util::debug(format!("vm: volumes: {err:#}"));
-    }
+    // Volumes are read-only: their disks are just copies.
+    let _ = fs::remove_dir_all(dir.join("vol"));
     Ok(match outcome? {
         Outcome::Exit(code) => (code, None),
         Outcome::Done => (0, None),
@@ -677,43 +663,32 @@ fn run_container_inner(
     })
 }
 
-/// -v for Linux containers: copy-in/copy-out tar disks (see vmvol.rs).
+/// -v for Linux containers: read-only tar disks (see vmvol.rs).
 fn volume_drives(
     store: &Store,
     dir: &Path,
     mounts: &[MountSpec],
     first_dev: usize,
 ) -> Result<(Vec<Drive>, Vec<Value>)> {
-    let _ = fs::remove_file(writeback_marker(dir));
     let volumes = crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev, &store.root)?;
-    let drives = volumes
+    Ok(volumes
         .iter()
-        .flat_map(|v| v.drives())
-        .map(|(path, format, readonly)| Drive {
-            path,
-            format,
-            readonly,
+        .map(|v| {
+            (
+                Drive {
+                    path: v.disk.clone(),
+                    format: "raw",
+                    readonly: true,
+                },
+                v.config_entry(),
+            )
         })
-        .collect();
-    Ok((drives, volumes.iter().map(|v| v.config_entry()).collect()))
-}
-
-/// After QEMU exited: apply read-write volumes' changes to the host folders
-/// if the guest reported `exit`; otherwise leave the folders alone.
-fn finish_volume_drives(dir: &Path, mounts: &[MountSpec], guest_exited: bool) -> Result<()> {
-    let _ = fs::remove_file(writeback_marker(dir));
-    crate::vmvol::finish_mounts(&dir.join("vol"), mounts, guest_exited)
-}
-
-/// Exists while the guest writes rw volumes back (`{"t":"writeback"}`):
-/// `stop` then waits for it instead of killing QEMU at the timeout.
-fn writeback_marker(dir: &Path) -> PathBuf {
-    dir.join("logs").join("writeback")
+        .unzip())
 }
 
 /// `kire stop` for a Linux container: ask init to signal the command, kill
-/// QEMU after the timeout, then wait for the supervisor to finish (it copies
-/// read-write volumes back after QEMU exited), however long that takes.
+/// QEMU after the timeout, then wait for the supervisor to save the final
+/// state.
 pub fn stop(
     store: &Store,
     dir: &Path,
@@ -726,7 +701,6 @@ pub fn stop(
     let mut killed: Option<Instant> = None;
     let mut waiting_since: Option<Instant> = None;
     let mut told = false;
-    let mut told_writeback = false;
     let _lock = loop {
         let current = container::load_state(dir).unwrap_or_else(|_| state.clone());
         let mut vm_alive = current.status == "running" && util::is_alive(current.pid);
@@ -735,15 +709,8 @@ pub fn stop(
             if signalled != current.pid && api_send(store, &current.id, &term).is_ok() {
                 signalled = current.pid;
             }
-            // While the guest writes volumes back, allow it up to 30 more minutes.
-            let writing_back = writeback_marker(dir).exists()
-                && Instant::now() < deadline + Duration::from_secs(30 * 60);
-            if writing_back && !told_writeback && Instant::now() >= deadline {
-                eprintln!("kire: waiting for the container to copy its volumes back");
-                told_writeback = true;
-            }
             match killed {
-                None if Instant::now() >= deadline && !writing_back => {
+                None if Instant::now() >= deadline => {
                     let _ = util::signal_pid(current.pid, libc::SIGKILL);
                     killed = Some(Instant::now());
                 }
@@ -797,7 +764,7 @@ pub fn stop(
 fn continue_waiting(since: &mut Option<Instant>, told: &mut bool, vm_alive: bool, name: &str) {
     let since = since.get_or_insert_with(Instant::now);
     if !vm_alive && !*told && since.elapsed() > Duration::from_secs(2) {
-        eprintln!("kire: waiting for container {name} to write its volumes back");
+        eprintln!("kire: waiting for container {name} to shut down");
         *told = true;
     }
 }
@@ -1607,10 +1574,6 @@ fn read_ctl(
                 ctl_ready(ctl);
                 t.ready = true;
             }
-            // vm_log is <container>/logs/vm.log: see writeback_marker.
-            "writeback" => {
-                let _ = File::create(vm_log.with_file_name("writeback"));
-            }
             "done" => {
                 t.done = true;
                 if t.outcome.is_none() {
@@ -1952,24 +1915,6 @@ mod tests {
     }
 
     #[test]
-    fn rm_keeps_a_container_with_unfinished_copy_back() {
-        let dir = std::env::temp_dir().join(format!("kire-autorm-{}", util::random_hex(6)));
-        fs::create_dir_all(dir.join("vol")).unwrap();
-        fs::write(dir.join("vol/copyback-pending"), b"").unwrap();
-        let state: ContainerState = serde_json::from_value(json!({
-            "id": "x", "name": "c1", "image": "i", "image_digest": "d",
-            "created": "", "created_unix": 0, "status": "exited", "pid": 0,
-            "rootfs": "", "auto_remove": true,
-        }))
-        .unwrap();
-        auto_remove(&dir, &state);
-        assert!(dir.join("vol/copyback-pending").exists());
-        fs::remove_file(dir.join("vol/copyback-pending")).unwrap();
-        auto_remove(&dir, &state);
-        assert!(!dir.exists());
-    }
-
-    #[test]
     fn ctl_messages_set_outcome_and_route_exec_output() {
         let (guest, host) = UnixStream::pair().unwrap();
         let (client_host, mut client) = UnixStream::pair().unwrap();
@@ -2140,7 +2085,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let lock = claim_container(&dir, "c").unwrap();
         let err = claim_container(&dir, "c").err().unwrap();
-        assert!(format!("{err}").contains("still writing its volumes back"));
+        assert!(format!("{err}").contains("still shutting down"));
         // Handover: the descriptor is adopted (same file), the lock stays.
         begin_lock_handover(&lock);
         let fd: i32 = std::env::var(RUN_LOCK_FD_ENV).unwrap().parse().unwrap();

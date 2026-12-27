@@ -195,20 +195,17 @@ if want net; then
 	check_fail net.publish-haiku-refused kire run --rm -p 18081:80 haiku:latest /boot/system/bin/true
 fi
 
-# --- volumes (copy in, copy back for rw)
+# --- volumes (read-only copies; read-write is refused)
 if want vol; then
-	V=$WORK/vol; mkdir -p "$V/sub"; echo in-ro > "$V/a.txt"; echo del > "$V/gone.txt"; echo keep > "$V/sub/k.txt"
+	V=$WORK/vol; mkdir -p "$V/sub"; echo in-ro > "$V/a.txt"; echo keep > "$V/sub/k.txt"
 	check vol.ro-read "in-ro" kire run --rm -v "$V:/data:ro" "$ALPINE" cat /data/a.txt
+	check vol.ro-subdir "keep" kire run --rm -v "$V:/data:ro" "$ALPINE" cat /data/sub/k.txt
 	check vol.ro-write-fails "denied" kire run --rm -v "$V:/data:ro" "$ALPINE" sh -c 'echo x > /data/new 2>/dev/null && echo written || echo denied'
 	[ ! -e "$V/new" ] && ok vol.ro-host-untouched || ko vol.ro-host-untouched "$V/new appeared"
-	check vol.rw-read "keep" kire run --rm -v "$V:/data" "$ALPINE" cat /data/sub/k.txt
-	kire run --rm -v "$V:/data" "$ALPINE" sh -c 'echo new-file > /data/new.txt; echo changed > /data/a.txt; rm /data/gone.txt; mkdir -p /data/d2; echo deep > /data/d2/x' >"$LOG" 2>&1
-	check vol.rw-create "new-file" cat "$V/new.txt"
-	check vol.rw-modify "changed" cat "$V/a.txt"
-	[ ! -e "$V/gone.txt" ] && ok vol.rw-delete || ko vol.rw-delete "gone.txt still on the host"
-	check vol.rw-subdir "deep" cat "$V/d2/x"
-	W2=$WORK/vol2; mkdir -p "$W2"
-	check vol.two-volumes "in-ro|empty" kire run --rm -v "$V:/a:ro" -v "$W2:/b" "$ALPINE" sh -c 'printf "%s|" "$(cat /a/sub/k.txt | sed s/keep/in-ro/)"; ls /b | wc -l | sed s/^0$/empty/'
+	check_fail vol.rw-refused kire run --rm -v "$V:/data" "$ALPINE" true
+	grep -q "only support read-only volumes" "$LOG" && ok vol.rw-refused-message || ko vol.rw-refused-message "$(cat "$LOG")"
+	W2=$WORK/vol2; mkdir -p "$W2"; echo two > "$W2/b.txt"
+	check vol.two-volumes "in-ro|two" kire run --rm -v "$V:/a:ro" -v "$W2:/b:ro" "$ALPINE" sh -c 'printf "%s|" "$(cat /a/a.txt)"; cat /b/b.txt'
 fi
 
 # --- build

@@ -175,96 +175,22 @@ build disk (unpack mode, incremental: vda backing = previous disk, one layer).
 
 ### Volumes (`-v`) on the disk
 
-Each volume is a raw input disk, attached read-only; a rw volume also gets
-an output disk right after it (`vdc`, `vdd`… after any other disks, in `-v`
-order; config `"dev"` and `"out"`).
+Linux containers get **read-only** volumes only: `-v HOST:PATH:ro`. A `-v`
+without `:ro` is refused at create/run time ("Linux containers only support
+read-only volumes (-v HOST:PATH:ro); changes made in the container stay on
+its own disk"). Renku's QEMU can't share a folder live (no 9p/virtiofs), and
+merging a container's changes back into a live host folder kept producing
+bugs (lost host edits and attributes, writes outside the folder, races
+between containers, a hostile guest filling the host disk), so kire never
+writes to a volume's host folder.
 
-In: the host folder as a plain tar, no padding (a tar is whole 512-byte
-blocks). Its first entry is always `./` (dir, 0755, root). kire's own store
-is never packed: a volume inside it is refused, a volume containing it
-(`-v ~:/root`) leaves it out (and copy-back never writes there). Each file
-is packed at the size it had when stat'ed.
-
-Output disk: an empty qcow2 of 64 GiB virtual size. Why: BFS has no sparse
-files, so the old layout (room to grow on the raw input disk, 2× the folder,
-min 64 MiB) was really written on every start and still capped how much a
-run could add. A qcow2 grows only as the guest writes, so the only limit is
-the guest's tmpfs (its memory); the host reads it back with the same
-`Qcow2Reader` as build-step outputs. The input disk stays exactly the tar.
-
-For a rw volume the host also writes a manifest next to the disk
-(`containers/<id>/vol/vol<i>.manifest`): one JSON line per path with type,
-mode, size, mtime (s, ns), inode and symlink target, plus a SHA-256 of the
-contents for files whose mtime is within a second of the copy-in (the tar
-keeps whole seconds, so a guest edit in that second could not be told
-apart, as with git's "racily clean" entries). Paths left out are recorded
-as such.
-
-Out (rw volumes, after the command and all its processes ended): the guest
-sends `{"t":"writeback"}`, writes the tar from byte 16 of the output disk,
-syncs, writes the header at byte 0 (`KIREVOL1`, u64 LE length N; N bytes of
-uncompressed tar, relative names), syncs again, and only then sends `exit`.
-
-Copy-back (`src/vmvol.rs`, after QEMU exited) happens only if the guest sent
-`exit` and the header is valid; after a killed VM, a crash or an `error`, the
-folder is left untouched (with a warning if it was rw). The host first
-copies header and tar out of the qcow2 into `vol<i>.ret` (raw). The tar is
-checked whole (absolute or `..` names, a path twice, an entry before its
-folder, a hard link to anything but an earlier file: refused, nothing
-changed). Modes are masked with 0o1777 (no setuid/setgid onto the host);
-owners are never changed. Then, comparing the guest's tar, the manifest and
-the host folder as it is now:
-
-- a path the guest left as it was given (same type and mode; files: same
-  size and mtime, and contents when hashed; symlinks: same target) is not
-  touched, whatever the host did to it;
-- a path the guest changed or created is written only if the host's copy is
-  still what was copied in (same type, mode, inode; files: size and mtime to
-  the ns; symlinks: target), or absent for a new path. Otherwise the host's
-  version is kept and listed in a warning ("changed on the host", "also
-  created on the host", "deleted on the host");
-- a path that was copied in and is gone in the guest is deleted only if the
-  host's copy is unchanged; folders only when empty (a folder that got new
-  files on the host is kept);
-- paths created on the host during the run, and anything at or below a path
-  left out at copy-in, are never touched; two containers sharing a rw
-  volume don't overwrite each other: the second one's changes to paths the
-  first changed are kept out;
-- files and symlinks are replaced atomically: written under a temp name and
-  renamed over the old one, so a failure leaves the old file. The one
-  exception is a changed regular file that is a regular file with one link
-  on the host: it is rewritten in place (same inode, so BFS attributes and
-  xattrs survive) when the new contents fit in its size plus the free space
-  (checked with `fstatvfs`), so it can't run out of space half way; just
-  before writing, its metadata on the open descriptor must still be what the
-  decision was based on. A file with more than one link (other names may be
-  outside the folder; BFS has none) is replaced by rename, so its other
-  names keep the old contents. Replacing by rename gives a new inode: BFS
-  attributes of a file that could not be rewritten in place are not carried
-  over (that is only read-only files, which root never meets on Haiku, and
-  hard-linked files; copying attributes would need the Haiku `fs_*_attr`
-  calls, untested so far, so it is left out). Not enough free space for the
-  new contents: that path fails and the old file stays;
-- nothing is done through a symlink: every parent is checked to be a real
-  folder, files are opened with `O_NOFOLLOW` (on Haiku too: the VFS refuses
-  a symlink with `B_LINK_LIMIT` in `check_open_mode`), folder modes are set
-  last (deepest first) through an `O_NOFOLLOW|O_DIRECTORY` descriptor.
-
-Journal (`vol<i>.journal`): after each change, the path and the host's state
-right after it (or "removed"); before a rewrite in place, an intent line,
-synced. If kire is killed during copy-back or a path fails, the input and
-returned files, manifest and journal are kept with a synced
-`copyback-pending` marker; `--rm` then keeps the container and says
-`kire start <name>` retries and `kire rm <name>` drops the changes. The next
-start finishes the copy-back first: a path counts as kire's own only if the
-host still has exactly the state the journal recorded; anything the user
-changed since is kept and listed; a file whose rewrite in place was started
-and not finished is listed ("kire was interrupted while rewriting it: check
-it"), never trusted. If that retry fails too, kire warns and drops it. A
-copy-back problem never changes the container's exit code.
-
-`kire stop` waits (up to 30 min) instead of killing QEMU at its timeout when
-the guest has sent `writeback`, so a large volume under TCG is not lost.
+Each volume is a raw disk holding the host folder as a plain tar, attached
+read-only (`vdc`… after any other disks, in `-v` order). No padding: BFS has
+no sparse files, and a tar is a whole number of 512-byte blocks. kire's own
+store is never packed: a volume inside it is refused, a volume containing it
+(`-v ~:/root`) leaves it out. Each file is packed at the size it had when
+stat'ed, so a file growing while it is read can't grow the disk. The disks
+are deleted after the run.
 
 ### `kire build` on the host (`src/build.rs`, `src/vmbuild.rs`)
 
@@ -365,20 +291,16 @@ same devices.
 The QEMU process is the container's "pid" in `state.json` (so `ps`,
 `is_alive` and `stop`'s kill fallback keep working); state gains
 `"runtime":"linux-vm"`. `stop` sends `signal 15` over ctl (through
-`api.sock`), waits the timeout, then kills QEMU; if the guest has sent
-`{"t":"writeback"}` (it is writing rw volumes back), it allows up to 30
-more minutes before the SIGKILL. `stop` then waits, without a time limit,
-until the supervisor has finished (it copies rw volumes into the host
-folders after QEMU exits), so a `stop` followed by `start` or `rm` never
-races the copy-back.
+`api.sock`), waits the timeout, then kills QEMU. `stop` then waits, without
+a time limit, until the supervisor has saved the final state, so a `stop`
+followed by `start` or `rm` never races it.
 
 **Locks** (advisory `flock`s, released when the holder exits, so a killed
 kire leaves none behind):
 
 - `<container>/run.lock`: held by the process that runs a Linux container
   (foreground `kire run`/`start`, or the supervisor, which inherits it from
-  `kire start -d`) until it has saved the final state, volume copy-back
-  included. `start` refuses while it is held; `rm` refuses too (`rm -f`
+  `kire start -d`) until it has saved the final state. `start` refuses while it is held; `rm` refuses too (`rm -f`
   stops the container and waits for it). Haiku containers have no run lock.
 - `<store>/images/<hex>/linux.qcow2.lock`: held while the image disk is
   made, so two kire processes never both make it; the second waits and
@@ -414,11 +336,10 @@ init `log` messages), `logs/qemu.log` (QEMU's own output), `logs/stdio.log`
 
 ## Limits (documented, not bugs)
 
-- `-v` is copy-in/copy-out, not live: the host folder is packed into a tar
-  disk at start; for read-write volumes the guest packs it back at exit and
-  kire applies what the container changed (see "Volumes on the disk"):
-  host-side changes made during the run are kept, and a VM that did not
-  finish cleanly changes nothing.
+- `-v` is read-only and a copy, not live: the host folder is packed into a
+  tar disk at start, so the container sees it as it was then. Read-write
+  volumes are refused; changes stay on the container's own disk (get files
+  out through the command's output, e.g. `tar c … | tar x` on the host).
 - One VM per container: about 1 s to start with NVMM, much slower under TCG.
 - No GPU, no `--privileged`, no host networking; UDP port publishing only if
   QEMU's slirp supports it (`hostfwd=udp:`).
@@ -480,7 +401,7 @@ strings resolve like runc: unknown names are an error (kind `other`),
 unknown numeric uids run with gid 0. The command runs as a session leader
 (`setsid`); `signal` goes to its process group (falls back to the pid).
 When it exits, everything else in the VM is killed (SIGKILL), output is
-flushed, rw volumes are written back, then `exit` is sent. `exit` code is
+flushed, then `exit` is sent. `exit` code is
 the status, or 128+signal. `"stdin": true` gives the command a pipe (or the
 pty) fed from `kire.stdin`. `{"t":"stdin_eof","bytes":N}`: init forwards
 exactly N bytes (counted from the start) and then closes the pipe (tty:
@@ -513,22 +434,14 @@ files init created, if still empty, are left out, and so are dirs that are
 in upper only because of copy-up: same mode and owner as in lower, not
 opaque, nothing packed below them. A `RUN true` gives an empty tar. Then `exit` (code 0) and
 `done`. A nonzero exit: `exit` only, no layer. If the layer does not fit in
-`layer_max` or on the disk: `error` (kind `other`), no `exit`.
+`layer_max` or on the disk: `error` (kind `other`), no `exit`. The layer is
+written data first, sync, then the length at byte 0, sync, so a VM killed
+half way never leaves a valid length over stale data.
 
-**Volumes** (`vdN` from `volumes[].dev`): in = a plain tar at byte 0 (zero
+**Volumes** (`vdN` from `volumes[].dev`): a plain tar at byte 0 (zero
 padding after it is fine), extracted into a tmpfs mounted at `target`
-(volumes live in guest RAM: keep them well under `--memory`), remounted
-read-only for `readonly`. The input's `./` entry sets the mount point's
-owner and mode. Out (rw only, after the command and all its processes
-ended, before `exit`), to `volumes[].out` (absent: `dev`):
-`{"t":"writeback"}`, then the tar from byte 16, sync,
-then `KIREVOL1`, u64 LE length N at byte 0, sync (N bytes of tar: relative
-names, dirs/files/symlinks/hard links, modes, owners, mtimes). If it does
-not fit on the disk or can't be written, the first 16 bytes are zeroed and
-a `log` message "volume <target> too large to copy back" (or "could not be
-copied back") is sent. The layer of `build` mode is written the same way:
-data, sync, length, sync. Read the disk after QEMU exited, and only if
-`exit` came.
+(volumes live in guest RAM: keep them well under `--memory`), then
+remounted read-only, whatever `readonly` says. Nothing is written back.
 
 **Errors** anywhere (bad config, mount failure, panic) → `{"t":"error",
 "kind":"other","msg":…}`, then power off. Init's own diagnostics go to the
