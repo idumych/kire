@@ -75,7 +75,7 @@ class VM:
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         config_block(os.path.join(self.dir, "config.raw"), cfg)
-        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+        accel = os.environ.get("KIRE_TEST_ACCEL") or ("kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
         cmd = [
             "qemu-system-x86_64", "-nodefaults", "-no-user-config", "-nographic",
             "-no-reboot", "-accel", accel, "-cpu", "max", "-M", "q35",
@@ -203,14 +203,14 @@ def exit_code(vm):
 
 # --- alpine ------------------------------------------------------------------
 
-def fetch_alpine():
-    """alpine:3.20 linux/amd64 layer blob from Docker Hub, cached."""
+def fetch_image(repo, tag):
+    """Layer blobs of repo:tag (linux/amd64) from Docker Hub, cached.
+    Returns [(path, media_type)]."""
     d = os.path.join(ARGS.work, "blobs")
     os.makedirs(d, exist_ok=True)
-    marker = os.path.join(d, "alpine-3.20-amd64")
+    marker = os.path.join(d, "%s-%s-amd64.json" % (repo.replace("/", "_"), tag))
     if os.path.exists(marker):
-        return open(marker).read().strip()
-    repo = "library/alpine"
+        return json.load(open(marker))
     tok = json.load(urllib.request.urlopen(
         "https://auth.docker.io/token?service=registry.docker.io&scope=repository:%s:pull" % repo))["token"]
 
@@ -221,20 +221,75 @@ def fetch_alpine():
             req.add_header("Accept", accept)
         return urllib.request.urlopen(req)
 
-    idx = json.load(get("manifests/3.20", "application/vnd.oci.image.index.v1+json,"
+    idx = json.load(get("manifests/" + tag, "application/vnd.oci.image.index.v1+json,"
                         "application/vnd.docker.distribution.manifest.list.v2+json"))
     dig = [m["digest"] for m in idx["manifests"]
            if m["platform"]["os"] == "linux" and m["platform"]["architecture"] == "amd64"][0]
     man = json.load(get("manifests/" + dig, "application/vnd.oci.image.manifest.v1+json,"
                         "application/vnd.docker.distribution.manifest.v2+json"))
-    layer = man["layers"][0]
-    path = os.path.join(d, layer["digest"].split(":")[1])
-    with get("blobs/" + layer["digest"]) as r, open(path + ".tmp", "wb") as f:
-        shutil.copyfileobj(r, f)
-    os.rename(path + ".tmp", path)
+    out = []
+    for layer in man["layers"]:
+        path = os.path.join(d, layer["digest"].split(":")[1])
+        if not os.path.exists(path):
+            with get("blobs/" + layer["digest"]) as r, open(path + ".tmp", "wb") as f:
+                shutil.copyfileobj(r, f)
+            os.rename(path + ".tmp", path)
+        out.append([path, layer["mediaType"]])
     with open(marker, "w") as f:
-        f.write(path + "\n" + layer["mediaType"] + "\n")
-    return open(marker).read().strip()
+        json.dump(out, f)
+    return out
+
+
+def fetch_alpine():
+    path, media = fetch_image("library/alpine", "3.20")[0]
+    return path + "\n" + media
+
+
+def unpack_image(name, layers):
+    img = os.path.join(ARGS.work, name + ".img")
+    if os.path.exists(img):
+        os.unlink(img)
+    make_disk(img, 64 << 30)
+    disks = [(img, disk_fmt(), False)] + [(p, "raw", True) for p, _ in layers]
+    cfg = {"mode": "unpack", "layers": [{"dev": "vd" + chr(ord("c") + i), "media_type": m}
+                                        for i, (_, m) in enumerate(layers)]}
+    t = time.time()
+    vm = VM(name + "-unpack", cfg, disks, network=False)
+    m = vm.wait_type("done", 300)
+    vm.finish()
+    expect(m["t"] == "done", "unpack %s: %r" % (name, m), vm)
+    log("   %s: %d layers unpacked in %.1fs" % (name, len(layers), time.time() - t))
+    return img
+
+
+def test_python_image():
+    """A real multi-layer image."""
+    img = unpack_image("python", fetch_image("library/python", "3.12-alpine"))
+    disk = os.path.join(ARGS.work, "python-run.disk")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    make_disk(disk, 4 << 30, backing=img)
+    vm = VM("python-run", run_cfg(["python3", "-c", "import ssl, sqlite3; print(6*7)"]),
+            [(disk, disk_fmt(), False)])
+    code = exit_code(vm)
+    vm.finish()
+    expect(code == 0 and vm.out["stdout"] == b"42\n", "python: %r %r" % (code, vm.out), vm)
+
+
+def test_debian_image():
+    img = unpack_image("debian", fetch_image("library/debian", "bookworm-slim"))
+    disk = os.path.join(ARGS.work, "debian-run.disk")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    make_disk(disk, 4 << 30, backing=img)
+    vm = VM("debian-run", run_cfg(["/bin/bash", "-c", "cat /etc/debian_version; ls -l /proc/self/fd/ >/dev/null; "
+                                   "echo <(true); su -s /bin/sh nobody -c 'id -un'; getent hosts localhost"]),
+            [(disk, disk_fmt(), False)])
+    code = exit_code(vm)
+    vm.finish()
+    out = vm.out["stdout"]
+    expect(code == 0 and out.startswith(b"12.") and b"/dev/fd/" in out and b"nobody\n" in out,
+           "debian: %r %r" % (code, vm.out), vm)
 
 
 def image_disk():
@@ -610,7 +665,7 @@ def test_orphans():
 
 
 TESTS = ["unpack", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
-         "stdin", "exec_and_signal", "volumes", "build", "persist", "orphans"]
+         "stdin", "exec_and_signal", "volumes", "build", "persist", "orphans", "python_image", "debian_image"]
 
 
 def main():
