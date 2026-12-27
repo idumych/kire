@@ -15,7 +15,7 @@ use crate::util;
 
 /// Release number of the VM kit this kire uses (release `vmkit-<N>` under
 /// [`VMKIT_URL_BASE`]).
-pub const VMKIT_VERSION: u32 = 1;
+pub const VMKIT_VERSION: u32 = 2;
 const VMKIT_SHA256_X86_64: &str =
     "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
 const VMKIT_SHA256_AARCH64: &str =
@@ -916,13 +916,15 @@ mod tests {
     fn kit_url_override() {
         let default = kit_url(Arch::X86_64);
         assert!(default.starts_with(VMKIT_URL_BASE), "{default}");
-        assert!(default.ends_with("/vmkit-1/kire-vmkit-1-x86_64.tar.gz"));
+        assert!(default.ends_with(&format!(
+            "/vmkit-{VMKIT_VERSION}/kire-vmkit-{VMKIT_VERSION}-x86_64.tar.gz"
+        )));
         std::env::set_var("KIRE_VMKIT_URL", "https://example.org/kits/");
         let mirrored = kit_url(Arch::Aarch64);
         std::env::remove_var("KIRE_VMKIT_URL");
         assert_eq!(
             mirrored,
-            "https://example.org/kits/vmkit-1/kire-vmkit-1-aarch64.tar.gz"
+            format!("https://example.org/kits/vmkit-{VMKIT_VERSION}/kire-vmkit-{VMKIT_VERSION}-aarch64.tar.gz")
         );
     }
 
@@ -955,10 +957,9 @@ mod tests {
         assert!(!path.exists(), "must not create the lock file");
     }
 
-    /// The kit this kire pins must be the one vm/ builds. Ignored until the
-    /// lead tags vmkit-2 and bumps VMKIT_VERSION (and the checksums) to it.
+    /// The kit this kire pins must be the one vm/ builds: bump VMKIT_VERSION
+    /// and the checksums when vm/VERSION changes and its release is out.
     #[test]
-    #[ignore]
     fn pinned_kit_version_matches_vm_version() {
         assert_eq!(
             VMKIT_VERSION.to_string(),
