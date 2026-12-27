@@ -770,7 +770,8 @@ fn setup_etc(root: &Path, cfg: &Value, hostname: &str, stubs: &mut HashSet<Vec<u
 }
 
 struct Volume {
-    dev: String,
+    /// Where a rw volume is written back (`out` in the config; else `dev`).
+    out: String,
     target: String,
     path: PathBuf,
     readonly: bool,
@@ -794,8 +795,12 @@ fn setup_volumes(root: &Path, cfg: &Value, stubs: &mut HashSet<Vec<u8>>) -> R<Ve
         if readonly {
             sys::mount("", &path, "", libc::MS_REMOUNT | libc::MS_RDONLY, "")?;
         }
+        let out_dev = match v.str_of("out") {
+            "" => dev.clone(),
+            name => format!("/dev/{}", name),
+        };
         out.push(Volume {
-            dev,
+            out: out_dev,
             target,
             path,
             readonly,
@@ -867,7 +872,7 @@ fn write_back_volumes(vols: &[Volume]) {
             skip_if_empty: HashSet::new(),
             lower: None,
         };
-        let r = tar_to_dev(&v.path, &v.dev, &opt, 16, u64::MAX, |n| {
+        let r = tar_to_dev(&v.path, &v.out, &opt, 16, u64::MAX, |n| {
             let mut h = b"KIREVOL1".to_vec();
             h.extend_from_slice(&n.to_le_bytes());
             h
@@ -876,7 +881,7 @@ fn write_back_volumes(vols: &[Volume]) {
             Ok(n) => eprintln!("kire-init: volume {}: {} bytes written back", v.target, n),
             Err(e) => {
                 // Make sure the host sees no KIREVOL1 magic.
-                if let Ok(mut f) = OpenOptions::new().write(true).open(&v.dev) {
+                if let Ok(mut f) = OpenOptions::new().write(true).open(&v.out) {
                     let _ = f.write_all(&[0u8; 16]);
                     let _ = f.sync_all();
                 }
