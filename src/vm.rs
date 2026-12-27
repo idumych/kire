@@ -14,11 +14,9 @@ use crate::store::Store;
 use crate::util;
 
 /// Release number of the VM kit this kire uses (`vmkit-<N>` on idumych/kire).
-// TODO(vmkit-1): set the real SHA-256 sums once the lead publishes vmkit-1.
-// Until then `kire vm fetch` refuses and KIRE_VMKIT=<dir> must be used.
 pub const VMKIT_VERSION: u32 = 1;
-const VMKIT_SHA256_X86_64: &str = "";
-const VMKIT_SHA256_AARCH64: &str = "";
+const VMKIT_SHA256_X86_64: &str = "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
+const VMKIT_SHA256_AARCH64: &str = "26671e99ee1669aaede8c8b81216728a93cd0060ab445ace536be250655db7a2";
 const VMKIT_URL_BASE: &str = "https://github.com/idumych/kire/releases/download";
 
 pub const RUNTIME_LINUX_VM: &str = "linux-vm";
