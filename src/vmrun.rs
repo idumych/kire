@@ -494,10 +494,7 @@ fn run_container_inner(
         Outcome::Exit(code) => (code, None),
         Outcome::Done => (0, None),
         Outcome::Error { kind, msg } => (if kind == "notfound" { 127 } else { 126 }, Some(msg)),
-        Outcome::NoResult(tail) => {
-            eprintln!("kire: VM exited without a result{tail}");
-            (125, Some("VM exited without a result".into()))
-        }
+        Outcome::NoResult(tail) => (125, Some(format!("VM exited without a result{tail}"))),
     })
 }
 
@@ -962,7 +959,18 @@ fn run_vm_tracked(
     };
     let signals = if forward {
         let ctl = ctl_writer.clone();
+        let qemu_pid = child.id() as i32;
+        let mut interrupts = 0;
         Some(SignalForwarder::install(move |sig| {
+            if sig == libc::SIGINT {
+                // A third ^C gives up on the guest.
+                interrupts += 1;
+                if interrupts >= 3 {
+                    eprintln!("kire: killing the VM");
+                    let _ = util::signal_pid(qemu_pid, libc::SIGKILL);
+                    return;
+                }
+            }
             let msg = if sig == libc::SIGWINCH {
                 if !tty {
                     return;
@@ -1303,7 +1311,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 struct SignalForwarder;
 
 impl SignalForwarder {
-    fn install(handler: impl Fn(libc::c_int) + Send + 'static) -> Result<SignalForwarder> {
+    fn install(mut handler: impl FnMut(libc::c_int) + Send + 'static) -> Result<SignalForwarder> {
         let mut fds = [0 as libc::c_int; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             bail!("pipe: {}", std::io::Error::last_os_error());
