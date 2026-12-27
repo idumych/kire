@@ -87,6 +87,13 @@ echo "kire: $(command -v "$K" || echo "$K"), store $KIRE_ROOT"
 "$K" info 2>&1 | grep -E 'VM kit|Accelerator|QEMU' | sed 's/^/  /'
 echo
 
+# --- VM kit: the released kit downloads and verifies (skipped with KIRE_VMKIT)
+if want kit; then
+	if [ -n "${KIRE_VMKIT:-}" ]; then sk kit.fetch "KIRE_VMKIT is set"
+	elif kire vm fetch >"$LOG" 2>&1 && "$K" info 2>/dev/null | grep -q 'VM kit: *[0-9]' && ! "$K" info 2>/dev/null | grep -q 'not downloaded'; then ok kit.fetch
+	else ko kit.fetch "kire vm fetch failed or kire info doesn't show the kit"; fi
+fi
+
 # --- images
 if want pull; then
 	for img in "$ALPINE" "$DEBIAN"; do
