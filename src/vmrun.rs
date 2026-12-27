@@ -778,7 +778,7 @@ fn run_vm_tracked(
         } else {
             "NVMM"
         };
-        eprintln!("kire: warning: no hardware virtualization ({what}); the VM runs under TCG and will be slow");
+        eprintln!("kire: warning: no hardware virtualization enabled ({what}); the VM runs under TCG and will be slow");
     }
     let debug = std::env::var_os("KIRE_VM_DEBUG").is_some();
 
