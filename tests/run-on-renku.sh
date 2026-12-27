@@ -21,7 +21,7 @@ DEST=/boot/home/src/kire-test-run
 REV=$(git -C "$HERE" rev-parse --short "$REF")
 
 echo "== $REF ($REV) -> $VM:$DEST"
-git -C "$HERE" archive --prefix=t/ "$REF" | ssh "$VM" "mkdir -p $DEST && cd $DEST && rm -rf t.new && mkdir t.new && tar xf - -C t.new && find . -mindepth 1 -maxdepth 1 ! -name target ! -name t.new -exec rm -rf {} + && mv t.new/t/* t.new/t/.[!.]* . 2>/dev/null; rm -rf t.new"
+git -C "$HERE" archive --prefix=t/ "$REF" | ssh "$VM" "mkdir -p $DEST && cd $DEST && rm -rf t.new && mkdir t.new && tar xmf - -C t.new && find . -mindepth 1 -maxdepth 1 ! -name target ! -name t.new -exec rm -rf {} + && mv t.new/t/* t.new/t/.[!.]* . 2>/dev/null; rm -rf t.new"
 
 # The checks themselves always come from this working tree, so any ref
 # (one without tests/, or a merge of other branches) can be tested.
