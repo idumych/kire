@@ -17,9 +17,9 @@ use crate::util;
 /// [`VMKIT_URL_BASE`]).
 pub const VMKIT_VERSION: u32 = 2;
 const VMKIT_SHA256_X86_64: &str =
-    "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
+    "da4affdd0c741c007dc42fa15777ad8a8f4733d6abac2263b4910ef113bfe71e";
 const VMKIT_SHA256_AARCH64: &str =
-    "26671e99ee1669aaede8c8b81216728a93cd0060ab445ace536be250655db7a2";
+    "1b23efd2f733c7253dcded259effef70b71906dd92de3de01ab9894239a32e41";
 /// Where the `vmkit-<N>` releases live. `KIRE_VMKIT_URL` overrides it (a
 /// mirror); the checksums above are checked either way.
 const VMKIT_URL_BASE: &str = "https://github.com/idumych/kire/releases/download";
