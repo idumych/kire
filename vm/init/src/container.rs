@@ -1,0 +1,913 @@
+//! `run` and `build` modes: set up the container's root, start the
+//! command, relay its stdio, serve ctl requests (signals, resize, exec),
+//! reap everything, report the exit code.
+
+use crate::b64;
+use crate::json::{obj, Value};
+use crate::layer::{self, PackOptions};
+use crate::net;
+use crate::sys::{self, check};
+use crate::tar;
+use crate::users;
+use crate::vm::{self, Fail, R};
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ROOT: &str = "/newroot";
+
+/// How to start a process in the container.
+#[derive(Clone, Debug)]
+struct Spec {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: String,
+    user: String,
+    tty: bool,
+    stdin: bool,
+    rows: u16,
+    cols: u16,
+}
+
+fn env_of(v: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for e in v.get("env").and_then(Value::as_arr).unwrap_or(&[]) {
+        if let Some(pair) = e.as_arr() {
+            if let (Some(k), Some(v)) = (
+                pair.first().and_then(Value::as_str),
+                pair.get(1).and_then(Value::as_str),
+            ) {
+                out.push((k.to_string(), v.to_string()));
+            }
+        } else if let Some((k, v)) = e.as_str().and_then(|s| s.split_once('=')) {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+impl Spec {
+    fn from(v: &Value) -> Spec {
+        Spec {
+            argv: v.strings_of("argv"),
+            env: env_of(v),
+            cwd: v.str_of("cwd").to_string(),
+            user: v.str_of("user").to_string(),
+            tty: v.bool_of("tty"),
+            stdin: v.get("stdin").and_then(Value::as_bool).unwrap_or(true),
+            rows: v.i64_of("rows").unwrap_or(24) as u16,
+            cols: v.i64_of("cols").unwrap_or(80) as u16,
+        }
+    }
+}
+
+fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
+    if !env.iter().any(|(x, _)| x == k) {
+        env.push((k.to_string(), v.to_string()));
+    }
+}
+
+struct Child {
+    pid: i32,
+    stdin: Option<File>,
+    stdout: Option<File>,
+    stderr: Option<File>,
+    /// pty master (tty mode); output and input both go through it.
+    master: Option<File>,
+}
+
+fn winsize(rows: u16, cols: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// A pty pair from a given ptmx: (master, slave), both close-on-exec.
+fn open_pty(ptmx: &Path) -> io::Result<(i32, i32)> {
+    let c = sys::cpath(ptmx)?;
+    let m =
+        check(unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) })?;
+    let unlock: libc::c_int = 0;
+    let sl = check(unsafe { libc::ioctl(m, libc::TIOCSPTLCK as _, &unlock) }).and_then(|_| {
+        check(unsafe {
+            libc::ioctl(
+                m,
+                libc::TIOCGPTPEER as _,
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        })
+    });
+    match sl {
+        Ok(sl) => Ok((m, sl)),
+        Err(e) => {
+            unsafe { libc::close(m) };
+            Err(io::Error::new(
+                e.kind(),
+                format!("pty {}: {}", ptmx.display(), e),
+            ))
+        }
+    }
+}
+
+/// Start `s` chrooted into the container. Callers that run concurrently
+/// with the reaper must hold the state lock (see `reap_loop`).
+fn spawn(s: &Spec, hostname: &str) -> R<Child> {
+    let root = Path::new(ROOT);
+    if s.argv.is_empty() {
+        return Err(Fail::other("no command given"));
+    }
+    let passwd = fs::read_to_string(root.join("etc/passwd")).unwrap_or_default();
+    let group = fs::read_to_string(root.join("etc/group")).unwrap_or_default();
+    let user = users::resolve(&s.user, &passwd, &group)?;
+    let mut env = s.env.clone();
+    set_env(
+        &mut env,
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    );
+    set_env(&mut env, "HOSTNAME", hostname);
+    set_env(&mut env, "HOME", &user.home);
+    if s.tty {
+        set_env(&mut env, "TERM", "xterm");
+    }
+    let cwd = if s.cwd.is_empty() {
+        "/".to_string()
+    } else {
+        s.cwd.clone()
+    };
+    let host_cwd = root.join(cwd.trim_start_matches('/'));
+    if fs::symlink_metadata(&host_cwd).is_err() {
+        let _ = fs::create_dir_all(&host_cwd);
+    }
+
+    let root_c = sys::cpath(root)?;
+    let cwd_c = CString::new(cwd.clone()).map_err(|_| Fail::other("bad cwd"))?;
+    let groups: Vec<libc::gid_t> = user.groups.clone();
+    let (uid, gid, tty) = (user.uid, user.gid, s.tty);
+
+    let mut cmd = Command::new(&s.argv[0]);
+    cmd.args(&s.argv[1..]).env_clear().envs(env);
+    let mut master = None;
+    if s.tty {
+        // The container's own devpts instance (init's /dev has none).
+        let (m, sl) = open_pty(&root.join("dev/pts/ptmx"))?;
+        let ws = winsize(s.rows, s.cols);
+        unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+        let slave = unsafe { File::from_raw_fd(sl) };
+        cmd.stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        master = Some(unsafe { File::from_raw_fd(m) });
+    } else {
+        cmd.stdin(if s.stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    }
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::chroot(root_c.as_ptr()) != 0 || libc::chdir(cwd_c.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::setsid();
+            if tty && libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        let kind = if e.kind() == io::ErrorKind::NotFound {
+            "notfound"
+        } else {
+            "other"
+        };
+        Fail {
+            kind,
+            msg: if kind == "notfound" {
+                format!(
+                    "exec: \"{}\": executable file not found in $PATH",
+                    s.argv[0]
+                )
+            } else {
+                format!("exec: \"{}\": {}", s.argv[0], e)
+            },
+        }
+    })?;
+    // The slave fds were moved into `cmd`; drop them so the master sees EOF.
+    drop(cmd);
+    let pid = child.id() as i32;
+    Ok(Child {
+        pid,
+        stdin: child
+            .stdin
+            .take()
+            .map(|p| unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(p)) }),
+        stdout: child
+            .stdout
+            .take()
+            .map(|p| unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(p)) }),
+        stderr: child
+            .stderr
+            .take()
+            .map(|p| unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(p)) }),
+        master,
+    })
+}
+
+fn exit_code(status: i32) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        255
+    }
+}
+
+/// Copy `src` to `dst` until EOF (EIO from a pty master counts as EOF).
+fn pump(mut src: File, dst: &mut dyn Write) {
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.write_all(&buf[..n]).is_err() {
+                    // Keep draining so the writer never blocks.
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Where stdin bytes go: a pipe (EOF = close) or a pty master (EOF = ^D).
+enum Sink {
+    Pipe(File),
+    Pty(File),
+}
+
+impl Sink {
+    fn file(&mut self) -> &mut File {
+        match self {
+            Sink::Pipe(f) | Sink::Pty(f) => f,
+        }
+    }
+    fn eof(self) {
+        if let Sink::Pty(mut f) = self {
+            let _ = f.write_all(&[4]);
+        }
+    }
+}
+
+/// kire.stdin → the command. Reads on a port return 0 while kire is not
+/// connected, so EOF only comes as {"t":"stdin_eof"} on ctl; after it, the
+/// port is drained until it has been quiet for 100 ms.
+fn stdin_relay(mut port: File, mut sink: Sink, eof: Arc<AtomicBool>) {
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: port.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if n > 0 && pfd.revents & libc::POLLIN != 0 {
+            match port.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    let _ = sink.file().write_all(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {}
+            }
+        }
+        if eof.load(Ordering::SeqCst) {
+            break;
+        }
+        if n > 0 {
+            // POLLHUP: kire not connected; don't spin.
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    sink.eof();
+}
+
+struct Exec {
+    pid: i32,
+    stdin: mpsc::Sender<Option<Vec<u8>>>,
+    outputs: Vec<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct State {
+    execs: HashMap<String, Exec>,
+    stopping: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    main_pid: i32,
+    master: Option<File>,
+    stdin_eof: Arc<AtomicBool>,
+    spec: Spec,
+    hostname: String,
+}
+
+fn kill_group(pid: i32, sig: i32) {
+    if unsafe { libc::kill(-pid, sig) } != 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+/// An output stream of an exec session → `exec_out` messages.
+fn exec_output(id: String, fd: i32, mut src: File) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => vm::send(&obj(&[
+                    ("t", "exec_out".into()),
+                    ("id", id.as_str().into()),
+                    ("fd", fd.into()),
+                    ("data", b64::encode(&buf[..n]).into()),
+                ])),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn start_exec(sh: &Shared, msg: &Value) {
+    let id = msg.str_of("id").to_string();
+    let mut spec = Spec::from(msg);
+    if msg.get("env").is_none() {
+        spec.env = sh.spec.env.clone();
+    }
+    if msg.get("user").is_none() {
+        spec.user = sh.spec.user.clone();
+    }
+    if spec.cwd.is_empty() {
+        spec.cwd = sh.spec.cwd.clone();
+    }
+    let mut st = sh.state.lock().unwrap();
+    let res = if st.stopping {
+        Err(Fail::other("container is stopping"))
+    } else {
+        spawn(&spec, &sh.hostname)
+    };
+    let child = match res {
+        Ok(c) => c,
+        Err(f) => {
+            vm::log(&format!("exec {}: {}", id, f.msg));
+            let code = if f.kind == "notfound" { 127 } else { 126 };
+            vm::send(&obj(&[
+                ("t", "exec_exit".into()),
+                ("id", id.as_str().into()),
+                ("code", code.into()),
+                ("error", f.msg.into()),
+                ("kind", f.kind.into()),
+            ]));
+            return;
+        }
+    };
+    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+    let mut outputs = Vec::new();
+    let sink = if let Some(m) = &child.master {
+        outputs.push(exec_output(id.clone(), 1, m.try_clone().unwrap()));
+        Some(Sink::Pty(m.try_clone().unwrap()))
+    } else {
+        outputs.push(exec_output(id.clone(), 1, child.stdout.unwrap()));
+        outputs.push(exec_output(id.clone(), 2, child.stderr.unwrap()));
+        child.stdin.map(Sink::Pipe)
+    };
+    if let Some(mut sink) = sink {
+        thread::spawn(move || {
+            while let Ok(Some(data)) = rx.recv() {
+                let _ = sink.file().write_all(&data);
+            }
+            sink.eof();
+        });
+    }
+    vm::send(&obj(&[
+        ("t", "exec_started".into()),
+        ("id", id.as_str().into()),
+        ("pid", child.pid.into()),
+    ]));
+    st.execs.insert(
+        id,
+        Exec {
+            pid: child.pid,
+            stdin: tx,
+            outputs,
+        },
+    );
+}
+
+fn handle_ctl(sh: &Shared, msg: &Value) {
+    match msg.str_of("t") {
+        "stdin_eof" => sh.stdin_eof.store(true, Ordering::SeqCst),
+        "signal" => kill_group(sh.main_pid, msg.i64_of("sig").unwrap_or(15) as i32),
+        "resize" => {
+            if let Some(m) = &sh.master {
+                let ws = winsize(
+                    msg.i64_of("rows").unwrap_or(24) as u16,
+                    msg.i64_of("cols").unwrap_or(80) as u16,
+                );
+                unsafe { libc::ioctl(m.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
+            }
+        }
+        "exec" => start_exec(sh, msg),
+        t @ ("exec_stdin" | "exec_stdin_eof" | "exec_signal" | "exec_resize") => {
+            let st = sh.state.lock().unwrap();
+            let Some(e) = st.execs.get(msg.str_of("id")) else {
+                return;
+            };
+            match t {
+                "exec_stdin" => match b64::decode(msg.str_of("data")) {
+                    Ok(d) => {
+                        let _ = e.stdin.send(Some(d));
+                    }
+                    Err(err) => vm::log(&format!("exec_stdin: {}", err)),
+                },
+                "exec_stdin_eof" => {
+                    let _ = e.stdin.send(None);
+                }
+                "exec_signal" => kill_group(e.pid, msg.i64_of("sig").unwrap_or(15) as i32),
+                _ => {}
+            }
+        }
+        other => vm::log(&format!("unknown ctl message {:?}", other)),
+    }
+}
+
+/// Lines from kire.ctl. Reads return 0 while kire is disconnected: wait.
+fn ctl_reader(port: File, sh: Arc<Shared>) {
+    let mut r = BufReader::new(port);
+    let mut line = String::new();
+    loop {
+        match r.read_line(&mut line) {
+            Ok(0) => thread::sleep(Duration::from_millis(50)),
+            Ok(_) if line.ends_with('\n') => {
+                let text = line.trim();
+                if !text.is_empty() {
+                    match crate::json::parse(text) {
+                        Ok(v) => handle_ctl(&sh, &v),
+                        Err(e) => vm::log(&format!("bad ctl message: {}", e)),
+                    }
+                }
+                line.clear();
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                eprintln!("kire-init: ctl read: {}", e);
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Reap every child (we are PID 1: orphans come to us too) until the main
+/// command exits; returns its exit code. waitid(WNOWAIT) first, then the
+/// state lock, then the real wait: so a pid is never reaped while
+/// `start_exec` is between fork and recording the pid (std's spawn also
+/// waits on a child whose exec failed).
+fn reap_loop(sh: &Shared) -> i32 {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            continue;
+        }
+        let pid = unsafe { info.si_pid() };
+        let mut st = sh.state.lock().unwrap();
+        let mut status = 0;
+        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
+            continue;
+        }
+        let code = exit_code(status);
+        if pid == sh.main_pid {
+            st.stopping = true;
+            return code;
+        }
+        let id = st
+            .execs
+            .iter()
+            .find(|(_, e)| e.pid == pid)
+            .map(|(k, _)| k.clone());
+        if let Some(id) = id {
+            let e = st.execs.remove(&id).unwrap();
+            thread::spawn(move || {
+                for h in e.outputs {
+                    let _ = h.join();
+                }
+                vm::send(&obj(&[
+                    ("t", "exec_exit".into()),
+                    ("id", id.as_str().into()),
+                    ("code", code.into()),
+                ]));
+            });
+        }
+    }
+}
+
+/// Kill whatever is left and reap it.
+fn kill_all() {
+    unsafe { libc::kill(-1, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let mut status = 0;
+        let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if r < 0 {
+            break; // ECHILD: all gone
+        }
+        if r == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Create `rel` under the root if it is missing, remembering that we did.
+fn ensure(root: &Path, rel: &str, dir: bool, stubs: &mut HashSet<Vec<u8>>) -> io::Result<PathBuf> {
+    let p = root.join(rel);
+    if fs::symlink_metadata(&p).is_err() {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dir {
+            fs::create_dir(&p)?;
+        } else {
+            File::create(&p)?;
+        }
+        stubs.insert(rel.as_bytes().to_vec());
+    }
+    Ok(p)
+}
+
+fn setup_dev(dev: &Path) -> io::Result<()> {
+    sys::mount(
+        "tmpfs",
+        dev,
+        "tmpfs",
+        libc::MS_NOSUID,
+        "mode=755,size=65536k",
+    )?;
+    for (name, major, minor) in [
+        ("null", 1, 3),
+        ("zero", 1, 5),
+        ("full", 1, 7),
+        ("random", 1, 8),
+        ("urandom", 1, 9),
+        ("tty", 5, 0),
+    ] {
+        let p = dev.join(name);
+        sys::mknod(&p, libc::S_IFCHR | 0o666, major, minor)?;
+        sys::chmod(&p, 0o666)?;
+    }
+    for (name, target) in [
+        ("ptmx", "pts/ptmx"),
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+        ("core", "/proc/kcore"),
+    ] {
+        std::os::unix::fs::symlink(target, dev.join(name))?;
+    }
+    fs::create_dir(dev.join("pts"))?;
+    fs::create_dir(dev.join("shm"))?;
+    sys::mount(
+        "devpts",
+        &dev.join("pts"),
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        "newinstance,ptmxmode=0666,mode=0620,gid=5",
+    )?;
+    sys::mount(
+        "shm",
+        &dev.join("shm"),
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        "mode=1777,size=65536k",
+    )?;
+    Ok(())
+}
+
+fn setup_mounts(root: &Path, stubs: &mut HashSet<Vec<u8>>) -> R<()> {
+    let nosuid = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let proc_ = ensure(root, "proc", true, stubs)?;
+    sys::mount("proc", &proc_, "proc", nosuid, "")?;
+    let sys_ = ensure(root, "sys", true, stubs)?;
+    sys::mount("sysfs", &sys_, "sysfs", nosuid | libc::MS_RDONLY, "")?;
+    if let Err(e) = sys::mount("cgroup2", &sys_.join("fs/cgroup"), "cgroup2", nosuid, "") {
+        eprintln!("kire-init: {}", e);
+    }
+    let dev = ensure(root, "dev", true, stubs)?;
+    setup_dev(&dev)?;
+    Ok(())
+}
+
+/// /etc/hosts, /etc/hostname, /etc/resolv.conf: written in init's own
+/// /run/kire and bind-mounted, so the image's files stay untouched (and
+/// never end up in a build layer).
+fn setup_etc(root: &Path, cfg: &Value, hostname: &str, stubs: &mut HashSet<Vec<u8>>) -> R<()> {
+    let user_net = cfg.str_of("network") != "none";
+    let ip = if user_net { "10.0.2.15" } else { "127.0.1.1" };
+    let hosts = format!(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{}\n",
+        ip, hostname
+    );
+    let mut resolv = String::new();
+    for d in cfg.strings_of("dns") {
+        resolv.push_str(&format!("nameserver {}\n", d));
+    }
+    if resolv.is_empty() && user_net {
+        resolv.push_str("nameserver 10.0.2.3\n");
+    }
+    for (name, content) in [
+        ("hosts", hosts),
+        ("hostname", format!("{}\n", hostname)),
+        ("resolv.conf", resolv),
+    ] {
+        let src = Path::new("/run/kire").join(name);
+        fs::write(&src, content)?;
+        let rel = format!("etc/{}", name);
+        let target = root.join(&rel);
+        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            // Mounting would follow the link outside the container.
+            fs::remove_file(&target)?;
+        }
+        ensure(root, &rel, false, stubs)?;
+        sys::mount(src.to_str().unwrap(), &target, "", libc::MS_BIND, "")?;
+    }
+    Ok(())
+}
+
+struct Volume {
+    dev: String,
+    target: String,
+    path: PathBuf,
+    readonly: bool,
+}
+
+fn setup_volumes(root: &Path, cfg: &Value, stubs: &mut HashSet<Vec<u8>>) -> R<Vec<Volume>> {
+    let mut out = Vec::new();
+    for v in cfg.get("volumes").and_then(Value::as_arr).unwrap_or(&[]) {
+        let target = v.str_of("target").to_string();
+        let rel = layer::clean(target.as_bytes())
+            .ok_or_else(|| Fail::other(format!("bad volume target {}", target)))?;
+        let rel = String::from_utf8_lossy(&rel).into_owned();
+        let path = ensure(root, &rel, true, stubs)?;
+        sys::mount("kirevol", &path, "tmpfs", 0, "mode=755")?;
+        let dev = format!("/dev/{}", v.str_of("dev"));
+        let f = File::open(&dev)
+            .map_err(|e| Fail::other(format!("volume {}: {}: {}", target, dev, e)))?;
+        layer::apply(&path, BufReader::with_capacity(1 << 20, f), false)
+            .map_err(|e| Fail::other(format!("volume {}: {}", target, e)))?;
+        let readonly = v.bool_of("readonly");
+        if readonly {
+            sys::mount("", &path, "", libc::MS_REMOUNT | libc::MS_RDONLY, "")?;
+        }
+        out.push(Volume {
+            dev,
+            target,
+            path,
+            readonly,
+        });
+    }
+    Ok(out)
+}
+
+/// Write a tar of `dir` to `dev` after a `header_len`-byte header that
+/// `header(n)` fills in once the tar's length n is known. Returns n.
+fn tar_to_dev(
+    dir: &Path,
+    dev: &str,
+    opt: &PackOptions,
+    header_len: u64,
+    max: u64,
+    header: impl Fn(u64) -> Vec<u8>,
+) -> io::Result<u64> {
+    let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
+    let size = f.seek(SeekFrom::End(0))?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&vec![0u8; header_len as usize])?;
+    struct Limited<W: Write> {
+        w: W,
+        left: u64,
+    }
+    impl<W: Write> Write for Limited<W> {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if b.len() as u64 > self.left {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "does not fit on its disk",
+                ));
+            }
+            let n = self.w.write(b)?;
+            self.left -= n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.w.flush()
+        }
+    }
+    let limit = size.saturating_sub(header_len).min(max);
+    let mut w = tar::Writer::new(Limited {
+        w: BufWriter::with_capacity(1 << 20, &f),
+        left: limit,
+    });
+    layer::pack(dir, &mut w, opt)?;
+    let n = w.written + 1024;
+    w.finish()?.w.flush()?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&header(n))?;
+    f.sync_all()?;
+    Ok(n)
+}
+
+fn write_back_volumes(vols: &[Volume]) {
+    for v in vols.iter().filter(|v| !v.readonly) {
+        let opt = PackOptions {
+            overlay: false,
+            skip_if_empty: HashSet::new(),
+        };
+        let r = tar_to_dev(&v.path, &v.dev, &opt, 16, u64::MAX, |n| {
+            let mut h = b"KIREVOL1".to_vec();
+            h.extend_from_slice(&n.to_le_bytes());
+            h
+        });
+        match r {
+            Ok(n) => eprintln!("kire-init: volume {}: {} bytes written back", v.target, n),
+            Err(e) => {
+                // Make sure the host sees no KIREVOL1 magic.
+                if let Ok(mut f) = OpenOptions::new().write(true).open(&v.dev) {
+                    let _ = f.write_all(&[0u8; 16]);
+                    let _ = f.sync_all();
+                }
+                vm::log(&format!(
+                    "volume {} too large to copy back ({})",
+                    v.target, e
+                ));
+            }
+        }
+    }
+}
+
+pub fn container(cfg: &Value, build: bool, ctl: File) -> R<()> {
+    let root = Path::new(ROOT);
+    fs::create_dir_all(root)?;
+    let mut stubs: HashSet<Vec<u8>> = HashSet::new();
+    if build {
+        fs::create_dir_all("/lower")?;
+        fs::create_dir_all("/scratch")?;
+        sys::mount("/dev/vda", Path::new("/lower"), "ext4", libc::MS_RDONLY, "")?;
+        let scratch = format!("/dev/{}", non_empty(cfg.str_of("scratch_dev"), "vdd"));
+        vm::mke2fs(&scratch)?;
+        sys::mount(&scratch, Path::new("/scratch"), "ext4", 0, "noinit_itable")?;
+        fs::create_dir_all("/scratch/upper")?;
+        fs::create_dir_all("/scratch/work")?;
+        sys::mount(
+            "overlay",
+            root,
+            "overlay",
+            0,
+            "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work,redirect_dir=off,index=off,metacopy=off",
+        )?;
+    } else {
+        sys::mount("/dev/vda", root, "ext4", 0, "noinit_itable")?;
+    }
+    let hostname = non_empty(cfg.str_of("hostname"), "kire").to_string();
+    setup_mounts(root, &mut stubs)?;
+    let _ = sys::check(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) });
+    let user_net = cfg.str_of("network") != "none";
+    net::setup(user_net).map_err(|e| Fail::other(e.to_string()))?;
+    setup_etc(root, cfg, &hostname, &mut stubs)?;
+    let vols = setup_volumes(root, cfg, &mut stubs)?;
+
+    let spec = Spec::from(cfg);
+    let stdout_port = vm::find_port("kire.stdout", Duration::from_secs(5))?;
+    let stderr_port = vm::find_port("kire.stderr", Duration::from_secs(5))?;
+    let stdin_port = vm::find_port("kire.stdin", Duration::from_secs(5))?;
+
+    let child = spawn(&spec, &hostname)?;
+    vm::send(&obj(&[("t", "started".into()), ("pid", child.pid.into())]));
+
+    // Relays for the main command; each says when it is done.
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let mut relays = 0;
+    let stdin_eof = Arc::new(AtomicBool::new(false));
+    let mut out_src = Vec::new();
+    let mut stdin_sink = None;
+    if let Some(m) = &child.master {
+        out_src.push((m.try_clone()?, stdout_port));
+        if spec.stdin {
+            stdin_sink = Some(Sink::Pty(m.try_clone()?));
+        }
+    } else {
+        out_src.push((child.stdout.unwrap(), stdout_port));
+        out_src.push((child.stderr.unwrap(), stderr_port));
+        stdin_sink = child.stdin.map(Sink::Pipe);
+    }
+    for (src, mut port) in out_src {
+        let tx = done_tx.clone();
+        relays += 1;
+        thread::spawn(move || {
+            pump(src, &mut port);
+            let _ = tx.send(());
+        });
+    }
+    if let Some(sink) = stdin_sink {
+        let eof = stdin_eof.clone();
+        thread::spawn(move || stdin_relay(stdin_port, sink, eof));
+    }
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State::default()),
+        main_pid: child.pid,
+        master: child.master,
+        stdin_eof,
+        spec: spec.clone(),
+        hostname: hostname.clone(),
+    });
+    {
+        let sh = shared.clone();
+        thread::spawn(move || ctl_reader(ctl, sh));
+    }
+
+    let code = reap_loop(&shared);
+    kill_all();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for _ in 0..relays {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if done_rx.recv_timeout(left).is_err() {
+            vm::log("output relay did not finish (is kire reading?)");
+            break;
+        }
+    }
+    write_back_volumes(&vols);
+
+    if build && code == 0 {
+        let layer_dev = format!("/dev/{}", non_empty(cfg.str_of("layer_dev"), "vdc"));
+        let max = cfg
+            .i64_of("layer_max")
+            .map(|n| n as u64)
+            .unwrap_or(u64::MAX);
+        // Unmount the merged view so the upper dir is final.
+        unsafe { libc::sync() };
+        vm::unmount_under(ROOT);
+        let opt = PackOptions {
+            overlay: true,
+            skip_if_empty: stubs,
+        };
+        let n = tar_to_dev(Path::new("/scratch/upper"), &layer_dev, &opt, 8, max, |n| {
+            n.to_le_bytes().to_vec()
+        })
+        .map_err(|e| Fail::other(format!("writing the layer to {}: {}", layer_dev, e)))?;
+        eprintln!("kire-init: layer: {} bytes", n);
+    }
+    vm::send(&obj(&[("t", "exit".into()), ("code", code.into())]));
+    if build && code == 0 {
+        vm::send(&obj(&[("t", "done".into())]));
+    }
+    Ok(())
+}
+
+fn non_empty<'a>(s: &'a str, default: &'a str) -> &'a str {
+    if s.is_empty() {
+        default
+    } else {
+        s
+    }
+}

@@ -290,3 +290,85 @@ init `log` messages), `logs/qemu.log` (QEMU's own output), `logs/stdio.log`
 - Match kire's style: anyhow, small free functions, no new crates unless
   unavoidable (ask first). The guest init uses std + libc only.
 - `cargo fmt`, `cargo clippy` clean where the existing code is.
+
+## Guest init: what it implements (vm/init)
+
+Clarifications of the contracts above, as implemented and tested by
+`vm/init/test/run-vm.sh` (QEMU + KVM, alpine:3.20). Host code must follow
+these.
+
+**Ports and connection.** Guest reads on a virtio port return 0 while the
+host side is not connected, and guest writes block until it is. So the
+host must connect to all four sockets (`ctl`, `stdout`, `stderr`, `stdin`),
+even in tty mode or without `-i`, and keep reading `stdout`/`stderr`, or
+the command blocks on output. Init writes all of the command's output to
+the ports **before** it sends `exit`; the host should keep draining
+`stdout`/`stderr` until QEMU has exited, then use the `exit` code.
+
+**ready** is sent in every mode, right after the config block was read.
+In `unpack` mode the host gets `ready`, then `done` (or `error`).
+
+**unpack.** vda gets `mke2fs` only when it has no ext2/3/4 superblock, so
+"incremental unpack" is: new qcow2 backed by the previous disk as vda, the
+one new layer as vdc. Compression is detected from the blob's first bytes
+(gzip, or plain tar); zstd is refused with an error. Whiteouts follow the
+OCI spec (they never remove entries of the same layer; opaque dirs keep what
+the same layer adds, before or after the marker). Kept: owner, mode incl.
+setuid, mtime, xattrs (`SCHILY.xattr.*`), char/block devices, fifos, hard
+links, symlinks; GNU long names and pax long paths. Layers are applied
+inside a chroot of the new root, so absolute symlinks resolve in the image.
+
+**run.** `/dev` is a tmpfs with null, zero, full, random, urandom, tty,
+ptmx→pts/ptmx, fd/stdin/stdout/stderr links, `pts` (devpts newinstance) and
+`shm`, not a devtmpfs (that would show the VM's disks). `/proc`, `/sys`
+(read-only), cgroup2 at `/sys/fs/cgroup`. `/etc/hosts`, `/etc/hostname`,
+`/etc/resolv.conf` are bind-mounted from files in init's own tmpfs (the
+image's files are not changed; an absent file gets an empty stub; a
+symlink there is replaced by the stub). `"dns": []` with network `user`
+→ `nameserver 10.0.2.3`. Env: PATH, HOSTNAME, HOME (from passwd) and, with
+tty, TERM=xterm are added when missing. `cwd` is created if missing. User
+strings resolve like runc: unknown names are an error (kind `other`),
+unknown numeric uids run with gid 0. The command runs as a session leader
+(`setsid`); `signal` goes to its process group (falls back to the pid).
+When it exits, everything else in the VM is killed (SIGKILL), output is
+flushed, rw volumes are written back, then `exit` is sent. `exit` code is
+the status, or 128+signal. `"stdin": true` gives the command a pipe (or the
+pty) fed from `kire.stdin`; after `{"t":"stdin_eof"}` init drains the port
+until it has been quiet for 100 ms, then closes the pipe (tty: sends ^D).
+A command that can't be started gives `{"t":"error","kind":"notfound"}`
+(not found in PATH) or `"other"`, after `ready`.
+
+**exec** (ctl message) optional keys: `env` absent → the container's env;
+`user` absent → the container's user; `cwd` "" → the container's cwd;
+`"stdin"` (default **true**: a pipe that stays open until
+`exec_stdin_eof`; send `"stdin":false` for /dev/null, i.e. no `-i`);
+`tty` (pty; output comes as `fd` 1). `exec_signal` goes to the exec's
+process group. If the exec cannot start, there is no `exec_started`, only
+`{"t":"exec_exit","id":…,"code":127|126,"kind":"notfound"|"other","error":"…"}`.
+`exec_exit` comes after the last `exec_out` of that id. Execs still running
+when the main command exits are killed without an `exec_exit`.
+
+**build.** Disks: vda = image disk (mounted read-only as the overlay's
+lower dir), `layer_dev` (default `vdc`), `scratch_dev` (default `vdd`,
+blank; init runs mke2fs on it), volumes after those. If the command exits
+0, the upper dir is written to `layer_dev` as: u64 LE length N, then N bytes
+of uncompressed tar (entries relative, dirs end in `/`, no `./` entry;
+whiteouts as empty `.wh.<name>` files, opaque dirs as `<dir>/.wh..wh..opq`;
+overlay's own `trusted.overlay.*` xattrs dropped; the mount points and stub
+files init created, if still empty, are left out). Then `exit` (code 0) and
+`done`. A nonzero exit: `exit` only, no layer. If the layer does not fit in
+`layer_max` or on the disk: `error` (kind `other`), no `exit`.
+
+**Volumes** (`vdN` from `volumes[].dev`): in = a plain tar at byte 0 (zero
+padding after it is fine), extracted into a tmpfs mounted at `target`
+(volumes live in guest RAM: keep them well under `--memory`), remounted
+read-only for `readonly`. Out (rw only, after the command and all its
+processes ended, before `exit`): `KIREVOL1`, u64 LE length N, N bytes of tar
+(relative names, dirs/files/symlinks/hard links, modes, owners, mtimes); if
+it does not fit on the disk, the first 16 bytes are zeroed and a `log`
+message "volume <target> too large to copy back" is sent. Read the disk
+after QEMU exited.
+
+**Errors** anywhere (bad config, mount failure, panic) → `{"t":"error",
+"kind":"other","msg":…}`, then power off. Init's own diagnostics go to the
+console (vm.log); important ones also as `{"t":"log"}`.
