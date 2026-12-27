@@ -72,6 +72,9 @@ trap cleanup EXIT INT TERM
 
 if [ "${1:-}" = --tty ]; then
 	TO=${T_TIMEOUT:-90}
+	# timeout(1) puts kire in a background process group unless --foreground:
+	# reading the terminal would then stop it with SIGTTIN.
+	kire() { timeout --foreground -s KILL "$TO" "$K" "$@"; }
 	# kire run -it: the command must see a terminal, and its size.
 	if [ -t 0 ] && [ -t 1 ]; then
 		check tty.isatty "tty-yes" kire run --rm -it "$ALPINE" sh -c '[ -t 0 ] && [ -t 1 ] && echo tty-yes'
