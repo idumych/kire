@@ -19,6 +19,7 @@ use crate::registry::RegistryClient;
 use crate::rootfs;
 use crate::store::{ImageRecord, Store};
 use crate::util;
+use crate::vm;
 
 struct Cleanup(PathBuf);
 
@@ -345,6 +346,7 @@ pub struct RunCommand {
     pub entrypoint: Option<String>,
     pub volumes: Vec<String>,
     pub allow_foreign: bool,
+    pub vm: crate::vm::VmOptions,
     pub image: String,
     pub command: Vec<String>,
     pub create_only: bool,
@@ -370,6 +372,7 @@ pub fn run(store: &Store, args: RunCommand) -> Result<i32> {
         mounts,
         auto_remove: args.rm,
         allow_foreign: args.allow_foreign,
+        vm: args.vm,
     };
     let state = container::create_container(store, &image, &options)?;
     if args.create_only {
@@ -514,12 +517,23 @@ pub fn exec(
     env: Vec<String>,
     workdir: Option<String>,
     user: Option<String>,
+    interactive: bool,
+    tty: bool,
 ) -> Result<i32> {
     if command.is_empty() {
         bail!("exec requires a command");
     }
     let env = parse_env(&env, &[])?;
-    container::exec_container(store, container_id, command, env, workdir, user)
+    container::exec_container(
+        store,
+        container_id,
+        command,
+        env,
+        workdir,
+        user,
+        interactive,
+        tty,
+    )
 }
 
 pub fn logs(store: &Store, container_id: &str, follow: bool) -> Result<()> {
@@ -768,6 +782,50 @@ pub fn info(store: &Store) -> Result<()> {
         "  Isolation:    chroot (native Haiku), bindfs /dev ({dev_filter}), \
          no namespaces or cgroups"
     );
+    match vm::Arch::host() {
+        Some(arch) => {
+            let kit = match vm::local_kit(store, arch) {
+                Ok(Some(kit)) => format!("{} ({})", kit.version, kit.dir.display()),
+                Ok(None) => format!("{} (not downloaded; kire vm fetch)", vm::VMKIT_VERSION),
+                Err(err) => format!("{err:#}"),
+            };
+            let qemu = vm::find_qemu(arch)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("qemu-system-{} not found", arch.qemu_name()));
+            println!("  Linux images: in a VM per container (linux/{})", arch.oci_name());
+            println!("  VM kit:       {kit}");
+            println!("  Accelerator:  {}", vm::detect_accel(arch).name());
+            println!("  QEMU:         {qemu}");
+        }
+        None => println!("  Linux images: unsupported on this architecture"),
+    }
+    Ok(())
+}
+
+pub fn vm_fetch(store: &Store) -> Result<()> {
+    let arch = vm::Arch::host().context("Linux images need an x86_64 or aarch64 host")?;
+    let kit = vm::fetch_kit(store, arch)?;
+    println!("VM kit {} in {}", kit.version, kit.dir.display());
+    Ok(())
+}
+
+pub fn vm_prune(store: &Store) -> Result<()> {
+    let in_use: std::collections::BTreeSet<String> = container::list_states(store)?
+        .into_iter()
+        .filter(|(_, state)| state.is_vm())
+        .map(|(_, state)| state.image_digest)
+        .collect();
+    let mut freed = 0u64;
+    for image in store.list_images()? {
+        let disk = vm::image_disk_path(store, &image.digest)?;
+        if !disk.is_file() || in_use.contains(&image.digest) {
+            continue;
+        }
+        freed += fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
+        fs::remove_file(&disk).with_context(|| format!("removing {}", disk.display()))?;
+        println!("deleted disk of {}", image.short_digest());
+    }
+    println!("freed {}", util::human_size(freed));
     Ok(())
 }
 
