@@ -15,8 +15,10 @@ use crate::util;
 
 /// Release number of the VM kit this kire uses (`vmkit-<N>` on idumych/kire).
 pub const VMKIT_VERSION: u32 = 1;
-const VMKIT_SHA256_X86_64: &str = "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
-const VMKIT_SHA256_AARCH64: &str = "26671e99ee1669aaede8c8b81216728a93cd0060ab445ace536be250655db7a2";
+const VMKIT_SHA256_X86_64: &str =
+    "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
+const VMKIT_SHA256_AARCH64: &str =
+    "26671e99ee1669aaede8c8b81216728a93cd0060ab445ace536be250655db7a2";
 const VMKIT_URL_BASE: &str = "https://github.com/idumych/kire/releases/download";
 
 pub const RUNTIME_LINUX_VM: &str = "linux-vm";
@@ -141,6 +143,37 @@ pub fn detect_accel(arch: Arch) -> Accel {
         return Accel::Nvmm;
     }
     Accel::Tcg
+}
+
+/// Why `detect_accel` fell back to TCG, for a warning; `None` when the user
+/// chose TCG with KIRE_VM_ACCEL (or the fallback needs no explanation).
+pub fn tcg_reason(arch: Arch) -> Option<String> {
+    if std::env::var_os("KIRE_VM_ACCEL").is_some() {
+        return None;
+    }
+    if Some(arch) != Arch::host() {
+        return Some(format!(
+            "{} images can't use hardware virtualization on this machine",
+            arch.qemu_name()
+        ));
+    }
+    if cfg!(target_os = "linux") {
+        return Some("/dev/kvm is not usable".to_string());
+    }
+    if arch != Arch::X86_64 {
+        return Some("NVMM is only available on x86_64".to_string());
+    }
+    if !device_usable("/dev/misc/nvmm") {
+        return Some("/dev/misc/nvmm is not usable".to_string());
+    }
+    Some(format!(
+        "NVMM is not used on this kernel ({}): Renku before hrev60072+4328 crashes \
+         when an NVMM guest exits; update Renku, or set KIRE_VM_ACCEL=nvmm to force it",
+        kernel_version()
+            .split_whitespace()
+            .next()
+            .unwrap_or("unknown")
+    ))
 }
 
 /// The running kernel's version string (`uname -v`), e.g. "hrev60072+4685 Dec 27 2026".
