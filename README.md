@@ -68,7 +68,13 @@ machine, started with QEMU.
 - **Volumes** (`src/vmvol.rs`): `-v HOST:CONTAINER[:ro]` copies the folder
   into the VM at start and, for read-write volumes, copies the changes back
   when the container exits. They aren't live shared folders: Renku's QEMU has
-  no 9p/virtiofs host side.
+  no 9p/virtiofs host side. Copy-back applies only what the container
+  changed, created or deleted, and only after the container exited cleanly
+  (a killed VM changes nothing). Files you edit, create or delete in the
+  folder during the run keep your version (kire warns about each one where
+  the container changed it too). Changed files are rewritten in place, so
+  their BFS attributes and hard links survive; folders the container removed
+  are deleted only if empty. kire's store is never copied into a volume.
 - **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
   `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
   overlay; the changes come back as an OCI layer. The result is a normal

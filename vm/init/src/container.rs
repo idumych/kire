@@ -846,6 +846,10 @@ fn tar_to_dev(
     layer::pack(dir, &mut w, opt)?;
     let n = w.written + 1024;
     w.finish()?.w.flush()?;
+    // Data on the disk before the header that makes it valid, and the
+    // header before we report success: a VM killed in between leaves no
+    // valid header over stale data.
+    f.sync_all()?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(&header(n))?;
     f.sync_all()?;
@@ -853,6 +857,10 @@ fn tar_to_dev(
 }
 
 fn write_back_volumes(vols: &[Volume]) {
+    if vols.iter().any(|v| !v.readonly) {
+        // Tells `kire stop` to wait for us rather than kill the VM.
+        vm::send(&obj(&[("t", "writeback".into())]));
+    }
     for v in vols.iter().filter(|v| !v.readonly) {
         let opt = PackOptions {
             overlay: false,
@@ -872,10 +880,12 @@ fn write_back_volumes(vols: &[Volume]) {
                     let _ = f.write_all(&[0u8; 16]);
                     let _ = f.sync_all();
                 }
-                vm::log(&format!(
-                    "volume {} too large to copy back ({})",
-                    v.target, e
-                ));
+                let what = if e.kind() == io::ErrorKind::StorageFull {
+                    "too large to copy back"
+                } else {
+                    "could not be copied back"
+                };
+                vm::log(&format!("volume {} {} ({})", v.target, what, e));
             }
         }
     }
