@@ -14,7 +14,9 @@ mod runtime;
 mod store;
 mod util;
 mod vm;
+mod vmbuild;
 mod vmrun;
+mod vmvol;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};

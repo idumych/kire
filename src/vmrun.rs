@@ -59,10 +59,6 @@ pub fn create(
     if cpus == 0 || cpus > 64 {
         bail!("--cpus must be between 1 and 64");
     }
-    if !options.mounts.is_empty() {
-        volume_support_check()?;
-    }
-
     let image_disk = ensure_image_disk(store, image)?;
     let _ = arch;
     fs::create_dir_all(dir.join("logs"))?;
@@ -498,30 +494,31 @@ fn run_container_inner(
     })
 }
 
-/// HOOK(build): -v for Linux containers. Replace the body with
-/// `crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev)` and
-/// map each volume to (Drive raw rw/ro, config_entry()).
+/// -v for Linux containers: copy-in/copy-out tar disks (see vmvol.rs).
 fn volume_drives(
     dir: &Path,
     mounts: &[MountSpec],
     first_dev: usize,
 ) -> Result<(Vec<Drive>, Vec<Value>)> {
-    let _ = (dir, first_dev);
-    if !mounts.is_empty() {
-        volume_support_check()?;
-    }
-    Ok((Vec::new(), Vec::new()))
+    let volumes = crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev)?;
+    Ok(volumes
+        .iter()
+        .map(|v| {
+            (
+                Drive {
+                    path: v.disk.clone(),
+                    format: "raw",
+                    readonly: v.readonly,
+                },
+                v.config_entry(),
+            )
+        })
+        .unzip())
 }
 
-/// HOOK(build): after QEMU exited; replace with `crate::vmvol::finish_volumes`.
+/// After QEMU exited: sync read-write volumes back into the host folders.
 fn finish_volume_drives(dir: &Path, mounts: &[MountSpec]) -> Result<()> {
-    let _ = (dir, mounts);
-    Ok(())
-}
-
-/// HOOK(build): remove once volume_drives is wired to vmvol.
-fn volume_support_check() -> Result<()> {
-    bail!("-v is not supported for Linux containers yet")
+    crate::vmvol::finish_mounts(&dir.join("vol"), mounts)
 }
 
 /// `kire stop` for a Linux container: ask init to signal the command,
