@@ -607,6 +607,7 @@ pub fn exec(
         "cwd": workdir.unwrap_or(cwd),
         "user": user.unwrap_or(settings.user),
         "tty": tty,
+        "stdin": interactive,
     });
     writeln!(stream, "{request}")?;
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
@@ -738,6 +739,8 @@ pub struct Launch {
 struct Tracker {
     outcome: Option<Outcome>,
     done: bool,
+    /// The guest sent {"t":"ready"}: its ports are open.
+    ready: bool,
 }
 
 /// Start QEMU, relay until it exits, and report how the guest ended.
@@ -928,10 +931,17 @@ fn run_vm_tracked(
     } else {
         None
     };
+    // The stdin socket stays open until QEMU exits: closing it makes QEMU
+    // drop data it has not handed to the guest yet.
     let _stdin_keep = if interactive {
         let ctl = ctl_writer.clone();
-        let mut sock = stdin_sock;
+        let mut sock = stdin_sock.try_clone()?;
+        let tracker = tracker.clone();
         std::thread::spawn(move || {
+            // QEMU drops bytes written before the guest opened kire.stdin.
+            while !tracker.lock().unwrap().ready {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 16 * 1024];
             // The guest learns where stdin ends from the byte count: the
@@ -952,11 +962,10 @@ fn run_vm_tracked(
             }
             let _ = send_line(&ctl, &json!({"t": "stdin_eof", "bytes": total}));
         });
-        None
+        stdin_sock
     } else {
-        // Keep the channel open until the VM ends (detached -i: stdin never
-        // ends, like `docker run -di`).
-        Some(stdin_sock)
+        // Detached -i: stdin never ends, like `docker run -di`.
+        stdin_sock
     };
     let signals = if forward {
         let ctl = ctl_writer.clone();
@@ -1089,6 +1098,7 @@ fn read_ctl(
                         .into(),
                 });
             }
+            "ready" => t.ready = true,
             "done" => {
                 t.done = true;
                 if t.outcome.is_none() {
