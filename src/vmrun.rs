@@ -438,7 +438,7 @@ fn run_container_inner(
         Relay::Terminal { interactive, .. } => interactive,
         Relay::Quiet => false,
     };
-    let (extra, volume_entries) = volume_drives(dir, &state.mounts, 2)?;
+    let (extra, volume_entries) = volume_drives(store, dir, &state.mounts, 2)?;
     let env_pairs: Vec<[String; 2]> = env_pairs(&env).into_iter().map(|(k, v)| [k, v]).collect();
     let config = json!({
         "mode": "run",
@@ -485,7 +485,13 @@ fn run_container_inner(
         container::save_state(dir, &s)
     });
     *state = state_cell.into_inner().unwrap();
-    finish_volume_drives(dir, &state.mounts)?;
+    // Copy rw volumes back only if the guest said `exit`: it sends that after
+    // writing them back and syncing. A failed copy-back is only warned about
+    // (it is retried at the next start); the exit code stays the command's.
+    let guest_exited = matches!(outcome, Ok(Outcome::Exit(_)));
+    if let Err(err) = finish_volume_drives(dir, &state.mounts, guest_exited) {
+        util::debug(format!("vm: volumes: {err:#}"));
+    }
     Ok(match outcome? {
         Outcome::Exit(code) => (code, None),
         Outcome::Done => (0, None),
@@ -496,11 +502,13 @@ fn run_container_inner(
 
 /// -v for Linux containers: copy-in/copy-out tar disks (see vmvol.rs).
 fn volume_drives(
+    store: &Store,
     dir: &Path,
     mounts: &[MountSpec],
     first_dev: usize,
 ) -> Result<(Vec<Drive>, Vec<Value>)> {
-    let volumes = crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev)?;
+    let _ = fs::remove_file(writeback_marker(dir));
+    let volumes = crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev, &store.root)?;
     Ok(volumes
         .iter()
         .map(|v| {
@@ -516,9 +524,17 @@ fn volume_drives(
         .unzip())
 }
 
-/// After QEMU exited: sync read-write volumes back into the host folders.
-fn finish_volume_drives(dir: &Path, mounts: &[MountSpec]) -> Result<()> {
-    crate::vmvol::finish_mounts(&dir.join("vol"), mounts)
+/// After QEMU exited: apply read-write volumes' changes to the host folders
+/// if the guest reported `exit`; otherwise leave the folders alone.
+fn finish_volume_drives(dir: &Path, mounts: &[MountSpec], guest_exited: bool) -> Result<()> {
+    let _ = fs::remove_file(writeback_marker(dir));
+    crate::vmvol::finish_mounts(&dir.join("vol"), mounts, guest_exited)
+}
+
+/// Exists while the guest writes rw volumes back (`{"t":"writeback"}`):
+/// `stop` then waits for it instead of killing QEMU at the timeout.
+fn writeback_marker(dir: &Path) -> PathBuf {
+    dir.join("logs").join("writeback")
 }
 
 /// `kire stop` for a Linux container: ask init to signal the command,
