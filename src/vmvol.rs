@@ -1158,6 +1158,46 @@ mod tests {
         builder.into_inner().unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    fn set_xattr(path: &Path) -> bool {
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let value = b"attr";
+        unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                c"user.kire".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            ) == 0
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_xattr(path: &Path) -> Option<Vec<u8>> {
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut buf = [0u8; 64];
+        let n = unsafe {
+            libc::getxattr(
+                c.as_ptr(),
+                c"user.kire".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        (n >= 0).then(|| buf[..n as usize].to_vec())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn set_xattr(_: &Path) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn get_xattr(_: &Path) -> Option<Vec<u8>> {
+        None
+    }
+
     fn ino(path: &Path) -> u64 {
         fs::symlink_metadata(path).unwrap().ino()
     }
@@ -1242,34 +1282,14 @@ mod tests {
         fs::write(host.join("gonedir/inner/f"), b"x").unwrap();
         fs::write(host.join("becomes_dir"), b"x").unwrap();
         fs::write(host.join("link1"), b"linked").unwrap();
-        fs::hard_link(host.join("link1"), host.join("link2")).unwrap();
+        // BFS has no hard links.
+        let linked = fs::hard_link(host.join("link1"), host.join("link2")).is_ok();
+        if !linked {
+            fs::write(host.join("link2"), b"linked").unwrap();
+        }
         fs::create_dir(host.join("d")).unwrap();
         // An xattr stands in for BFS attributes: it lives on the inode.
-        let xattr = |path: &Path| -> Option<Vec<u8>> {
-            let c = CString::new(path.as_os_str().as_bytes()).unwrap();
-            let mut buf = [0u8; 64];
-            let n = unsafe {
-                libc::getxattr(
-                    c.as_ptr(),
-                    c"user.kire".as_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    64,
-                )
-            };
-            (n >= 0).then(|| buf[..n as usize].to_vec())
-        };
-        let has_xattrs = {
-            let c = CString::new(host.join("edit.txt").as_os_str().as_bytes()).unwrap();
-            unsafe {
-                libc::setxattr(
-                    c.as_ptr(),
-                    c"user.kire".as_ptr(),
-                    b"attr".as_ptr().cast(),
-                    4,
-                    0,
-                ) == 0
-            }
-        };
+        let has_xattrs = set_xattr(&host.join("edit.txt"));
         // Old mtimes: the guest's edits are told apart by mtime alone.
         set_mtime_nofollow(&host.join("same.txt"), 1_000_000);
         set_mtime_nofollow(&host.join("edit.txt"), 1_000_000);
@@ -1303,12 +1323,17 @@ mod tests {
         assert_eq!(ino(&host.join("same.txt")), ino_same);
         assert_eq!(ino(&host.join("edit.txt")), ino_edit);
         if has_xattrs {
-            assert_eq!(xattr(&host.join("edit.txt")).as_deref(), Some(&b"attr"[..]));
+            assert_eq!(
+                get_xattr(&host.join("edit.txt")).as_deref(),
+                Some(&b"attr"[..])
+            );
         }
         // The hard link is kept: the edit shows through both names.
         assert_eq!(ino(&host.join("link1")), ino_link);
-        assert_eq!(ino(&host.join("link2")), ino_link);
-        assert_eq!(fs::read(host.join("link2")).unwrap(), b"linked, edited");
+        if linked {
+            assert_eq!(ino(&host.join("link2")), ino_link);
+            assert_eq!(fs::read(host.join("link2")).unwrap(), b"linked, edited");
+        }
         assert_eq!(mode(&host.join("new.sh")), 0o755);
         assert_eq!(mode(&host.join("d")), 0o700);
         assert_eq!(
