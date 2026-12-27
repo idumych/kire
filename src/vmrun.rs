@@ -937,6 +937,9 @@ fn run_vm_tracked(
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 16 * 1024];
+            // The guest learns where stdin ends from the byte count: the
+            // ctl message can overtake data still queued in the stdin port.
+            let mut total: u64 = 0;
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
@@ -944,12 +947,13 @@ fn run_vm_tracked(
                         if sock.write_all(&buf[..n]).is_err() {
                             return;
                         }
+                        total += n as u64;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            let _ = send_line(&ctl, &json!({"t": "stdin_eof"}));
+            let _ = send_line(&ctl, &json!({"t": "stdin_eof", "bytes": total}));
         });
         None
     } else {
