@@ -269,5 +269,5 @@ EOF
 TARBALL=$OUT/kire-vmkit-$N-$ARCH.tar.gz
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -C "$KIT" -cf - kernel initramfs.gz VERSION SOURCES | gzip -n -9 >"$TARBALL"
-sha256sum "$TARBALL" | tee "$TARBALL.sha256"
+(cd "$OUT" && sha256sum "$(basename "$TARBALL")") | tee "$TARBALL.sha256"
 ls -l "$KIT" "$TARBALL" >&2
