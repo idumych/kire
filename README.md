@@ -451,8 +451,8 @@ overridden with `KIRE_AUTHFILE`.
 
 `tests/linux-vm.sh` is an end-to-end check of Linux images, run on Renku
 itself: pull (alpine, debian), run, exit codes, stdin, `-it`, `-d` with
-`ps`/`logs`/`exec`/`stop`/`start`/`rm`, `-p`, `--network none`, `-v` (read-only
-and read-write), `kire build` FROM alpine, `save`/`load`, and a Haiku image
+`ps`/`logs`/`exec`/`stop`/`start`/`rm`, `-p`, `--network none`, `-v` (read-only,
+and that read-write is refused), `kire build` FROM alpine, `save`/`load`, and a Haiku image
 next to them. It prints PASS/FAIL per check and exits non-zero on failure. It
 uses its own store (`~/kire-test-root`), so your images are left alone.
 

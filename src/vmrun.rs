@@ -128,7 +128,7 @@ pub fn create(
         "hostname": hostname,
         "mounts": options.mounts.iter().map(|m| json!({
             "destination": m.target, "type": "copy", "source": m.source,
-            "options": if m.readonly { json!(["ro"]) } else { json!(["rw"]) },
+            "options": ["ro"],
         })).collect::<Vec<_>>(),
         "annotations": {
             "org.kire.image": image.digest,
@@ -606,7 +606,14 @@ fn run_container_inner(
         Relay::Terminal { interactive, .. } => interactive,
         Relay::Quiet => false,
     };
-    let (extra, volume_entries) = volume_drives(store, dir, &state.mounts, 2)?;
+    let (extra, volume_entries) = match volume_drives(store, dir, &state.mounts, 2) {
+        Ok(drives) => drives,
+        Err(err) => {
+            // Don't leave half-written volume disks behind.
+            let _ = fs::remove_dir_all(dir.join("vol"));
+            return Err(err);
+        }
+    };
     let env_pairs: Vec<[String; 2]> = env_pairs(&env).into_iter().map(|(k, v)| [k, v]).collect();
     let config = json!({
         "mode": "run",

@@ -632,33 +632,24 @@ def tar_bytes(files):
 
 
 def test_volumes():
-    rw = os.path.join(ARGS.work, "vol-rw.raw")
-    ro = os.path.join(ARGS.work, "vol-ro.raw")
-    for p, files in [(rw, {"keep": b"k\n", "gone": b"g\n", "sub": None, "sub/f": b"f\n"}),
-                     (ro, {"r": b"read only\n"})]:
-        data = tar_bytes(files)
+    vols = []
+    for name, files in [("vol-a.raw", {"keep": b"k\n", "sub": None, "sub/f": b"f\n"}),
+                        ("vol-b.raw", {"r": b"read only\n"})]:
+        p = os.path.join(ARGS.work, name)
         with open(p, "wb") as f:
-            f.write(data)
-            f.truncate(len(data) + (64 << 20))
+            f.write(tar_bytes(files))
+        vols.append(p)
     vm = run("vol", ["/bin/sh", "-c",
-                     "cat /ro/r; touch /ro/x 2>/dev/null && echo ro-writable; "
-                     "cat /work/keep; rm /work/gone; echo new > /work/sub/new; ln -s keep /work/link"],
-             extra_disks=[(rw, "raw", False), (ro, "raw", True)],
-             volumes=[{"dev": "vdc", "target": "/work", "readonly": False},
+                     "cat /ro/r; cat /work/keep /work/sub/f; "
+                     "touch /ro/x 2>/dev/null && echo ro-writable; "
+                     "rm /work/keep 2>/dev/null && echo work-writable; true"],
+             extra_disks=[(vols[0], "raw", True), (vols[1], "raw", True)],
+             volumes=[{"dev": "vdc", "target": "/work", "readonly": True},
                       {"dev": "vdd", "target": "/ro", "readonly": True}])
     code = exit_code(vm)
     vm.finish()
-    expect(code == 0 and vm.out["stdout"] == b"read only\nk\n", "volumes: %r %r" % (vm.out, code), vm)
-    with open(rw, "rb") as f:
-        head = f.read(16)
-        expect(head[:8] == b"KIREVOL1", "no KIREVOL1 header: %r" % head)
-        n = struct.unpack("<Q", head[8:])[0]
-        data = f.read(n)
-    with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        names = sorted(t.getnames())
-        expect(names == ["keep", "link", "sub", "sub/f", "sub/new"], "volume out: %r" % names)
-        expect(t.extractfile("sub/new").read() == b"new\n", "sub/new content")
-        expect(t.getmember("link").issym(), "link is a symlink")
+    expect(code == 0 and vm.out["stdout"] == b"read only\nk\nf\n",
+           "volumes: %r %r" % (vm.out, code), vm)
 
 
 def test_build():

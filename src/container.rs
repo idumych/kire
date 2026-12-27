@@ -820,7 +820,7 @@ pub fn stop_container(store: &Store, id_or_name: &str, timeout_secs: u64) -> Res
 pub fn remove_container(store: &Store, id_or_name: &str, force: bool) -> Result<()> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
-    // A Linux container's supervisor may still be writing volumes back
+    // A Linux container's supervisor may still be saving its final state
     // after the VM exited: it counts as running until it is done.
     let mut run_lock = None;
     let mut busy = false;
