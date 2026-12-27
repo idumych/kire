@@ -545,6 +545,12 @@ pub fn start_container(
 ) -> Result<ContainerState> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
+    // Held while a Linux container runs, until its supervisor is done.
+    let mut run_lock = None;
+    if state.is_vm() {
+        run_lock = Some(vmrun::claim_container(&dir, &state.name)?);
+        state = load_state(&dir)?;
+    }
     if state.status == "running" {
         if util::is_alive(state.pid) {
             bail!("container {} is already running", state.name);
@@ -572,7 +578,14 @@ pub fn start_container(
 
     if detached {
         let log = dir.join("logs/supervisor.log");
-        let child = match runtime::spawn_supervisor(&store.root, &state.id, &log) {
+        if let Some(lock) = &run_lock {
+            vmrun::begin_lock_handover(lock);
+        }
+        let spawned = runtime::spawn_supervisor(&store.root, &state.id, &log);
+        if run_lock.take().is_some() {
+            vmrun::end_lock_handover();
+        }
+        let child = match spawned {
             Ok(child) => child,
             Err(err) => {
                 cleanup_mounts(&dir, &mut state);
@@ -807,25 +820,37 @@ pub fn stop_container(store: &Store, id_or_name: &str, timeout_secs: u64) -> Res
 pub fn remove_container(store: &Store, id_or_name: &str, force: bool) -> Result<()> {
     let dir = find_container(store, id_or_name)?;
     let mut state = load_state(&dir)?;
-    if state.status == "running" && util::is_alive(state.pid) {
+    // A Linux container's supervisor may still be writing volumes back
+    // after the VM exited: it counts as running until it is done.
+    let mut run_lock = None;
+    if state.is_vm() {
+        run_lock = vmrun::lock_container(&dir)?;
+    }
+    let busy = state.is_vm() && run_lock.is_none();
+    if busy || (state.status == "running" && util::is_alive(state.pid)) {
         if !force {
             bail!(
                 "container {} is running; stop it first or use --force",
                 state.name
             );
         }
+        run_lock = None;
         let _ = stop_container(store, &state.id, 10)?;
         if !dir.exists() {
             // --rm containers remove themselves when they stop.
             return Ok(());
         }
         state = load_state(&dir)?;
+        if state.is_vm() {
+            run_lock = Some(vmrun::claim_container(&dir, &state.name)?);
+        }
     }
     if state.is_vm() {
         let _ = fs::remove_dir_all(vmrun::run_dir(store, &state.id));
     }
     cleanup_mounts(&dir, &mut state);
     fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    drop(run_lock);
     Ok(())
 }
 
