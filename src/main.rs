@@ -13,6 +13,7 @@ mod rootfs;
 mod runtime;
 mod store;
 mod util;
+mod vmbuild;
 mod vmvol;
 
 use anyhow::{Context, Result};

@@ -643,7 +643,7 @@ fn resolve_context_path(context: &Path, value: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn container_rel(value: &str) -> Result<PathBuf> {
+pub(crate) fn container_rel(value: &str) -> Result<PathBuf> {
     if !value.starts_with('/') {
         bail!("container destination must be absolute: {value}");
     }
