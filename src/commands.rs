@@ -317,6 +317,19 @@ pub fn tag(store: &Store, source: &str, target: &str) -> Result<()> {
 pub fn rmi(store: &Store, targets: &[String], force: bool) -> Result<()> {
     for target in targets {
         let record = store.resolve_image(target)?;
+        if vm::is_linux_image(&record.config) {
+            // Linux containers' disks are backed by the image's disk.
+            if let Some((_, state)) = container::list_states(store)?
+                .into_iter()
+                .find(|(_, state)| state.is_vm() && state.image_digest == record.digest)
+            {
+                bail!(
+                    "image {} is used by container {}; remove the container first",
+                    record.short_digest(),
+                    state.name
+                );
+            }
+        }
         let tags = store.tags_for(&record.digest)?;
         let matching_tag = tags.iter().find(|tag| tag.as_str() == target);
         if !force && tags.len() > 1 {

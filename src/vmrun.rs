@@ -66,13 +66,20 @@ pub fn create(
     let image_disk = ensure_image_disk(store, image)?;
     let _ = arch;
     fs::create_dir_all(dir.join("logs"))?;
-    vm::create_qcow2(&dir.join("disk.qcow2"), vm::IMAGE_DISK_SIZE, Some(&image_disk))?;
+    vm::create_qcow2(
+        &dir.join("disk.qcow2"),
+        vm::IMAGE_DISK_SIZE,
+        Some(&image_disk),
+    )?;
 
     let image_cfg = &image.config.config;
     let hostname = id[..id.len().min(12)].to_string();
     let mut env = container::merge_env(&image_cfg.env, &options.env);
     let defaults = [
-        ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        (
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
         ("HOSTNAME", hostname.as_str()),
     ];
     for (key, value) in defaults {
@@ -97,7 +104,10 @@ pub fn create(
     if !cwd.starts_with('/') {
         bail!("working directory must be absolute: {cwd}");
     }
-    let user = options.user.clone().unwrap_or_else(|| image_cfg.user.clone());
+    let user = options
+        .user
+        .clone()
+        .unwrap_or_else(|| image_cfg.user.clone());
     let settings = VmSettings {
         memory_mb,
         cpus,
@@ -315,7 +325,11 @@ fn process_of(spec: &Value) -> (Vec<String>, Vec<String>, String) {
         process
             .and_then(|p| p.get(key))
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let cwd = process
@@ -338,7 +352,11 @@ pub fn run_dir(store: &Store, id: &str) -> PathBuf {
 }
 
 /// `kire run` without -d: this process is the supervisor.
-pub fn start_foreground(store: &Store, dir: &Path, mut state: ContainerState) -> Result<ContainerState> {
+pub fn start_foreground(
+    store: &Store,
+    dir: &Path,
+    mut state: ContainerState,
+) -> Result<ContainerState> {
     let spec = util::read_json::<Value>(&container::config_path(dir))?;
     let settings = settings_of(&spec)?;
     let relay = Relay::Terminal {
@@ -354,7 +372,12 @@ pub fn start_foreground(store: &Store, dir: &Path, mut state: ContainerState) ->
 
 /// `kire __supervise` for a Linux container (detached runs).
 pub fn supervise(store: &Store, dir: &Path, mut state: ContainerState) -> Result<i32> {
-    run_container(store, dir, &mut state, Relay::Log(dir.join("logs/stdio.log")))?;
+    run_container(
+        store,
+        dir,
+        &mut state,
+        Relay::Log(dir.join("logs/stdio.log")),
+    )?;
     let code = state.exit_code.unwrap_or(0);
     if state.auto_remove {
         let _ = fs::remove_dir_all(dir);
@@ -420,10 +443,7 @@ fn run_container_inner(
         Relay::Quiet => false,
     };
     let (extra, volume_entries) = volume_drives(dir, &state.mounts, 2)?;
-    let env_pairs: Vec<[String; 2]> = env_pairs(&env)
-        .into_iter()
-        .map(|(k, v)| [k, v])
-        .collect();
+    let env_pairs: Vec<[String; 2]> = env_pairs(&env).into_iter().map(|(k, v)| [k, v]).collect();
     let config = json!({
         "mode": "run",
         "argv": argv,
@@ -484,7 +504,11 @@ fn run_container_inner(
 /// HOOK(build): -v for Linux containers. Replace the body with
 /// `crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev)` and
 /// map each volume to (Drive raw rw/ro, config_entry()).
-fn volume_drives(dir: &Path, mounts: &[MountSpec], first_dev: usize) -> Result<(Vec<Drive>, Vec<Value>)> {
+fn volume_drives(
+    dir: &Path,
+    mounts: &[MountSpec],
+    first_dev: usize,
+) -> Result<(Vec<Drive>, Vec<Value>)> {
     let _ = (dir, first_dev);
     if !mounts.is_empty() {
         volume_support_check()?;
@@ -505,14 +529,23 @@ fn volume_support_check() -> Result<()> {
 
 /// `kire stop` for a Linux container: ask init to signal the command,
 /// then kill QEMU after the timeout.
-pub fn stop(store: &Store, dir: &Path, mut state: ContainerState, timeout_secs: u64) -> Result<ContainerState> {
+pub fn stop(
+    store: &Store,
+    dir: &Path,
+    mut state: ContainerState,
+    timeout_secs: u64,
+) -> Result<ContainerState> {
     if state.status != "running" || !util::is_alive(state.pid) {
         state.status = "stopped".into();
         state.pid = 0;
         container::save_state(dir, &state)?;
         return Ok(state);
     }
-    let _ = api_send(store, &state.id, &json!({"t": "signal", "sig": libc::SIGTERM}));
+    let _ = api_send(
+        store,
+        &state.id,
+        &json!({"t": "signal", "sig": libc::SIGTERM}),
+    );
     let exited = crate::runtime::wait_for_pid_exit(state.pid, timeout_secs * 1000);
     if !exited {
         let _ = util::signal_pid(state.pid, libc::SIGKILL);
@@ -622,7 +655,9 @@ pub fn exec(
     let mut code = None;
     for line in reader.lines() {
         let Ok(line) = line else { break };
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         match msg.get("t").and_then(Value::as_str).unwrap_or("") {
             "exec_out" => {
                 let data = msg.get("data").and_then(Value::as_str).unwrap_or("");
@@ -642,7 +677,10 @@ pub fn exec(
                 break;
             }
             "error" => {
-                let text = msg.get("msg").and_then(Value::as_str).unwrap_or("exec failed");
+                let text = msg
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("exec failed");
                 drop(_raw);
                 eprintln!("kire: {text}");
                 let notfound = msg.get("kind").and_then(Value::as_str) == Some("notfound");
@@ -676,7 +714,10 @@ pub enum Relay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Exit(i32),
-    Error { kind: String, msg: String },
+    Error {
+        kind: String,
+        msg: String,
+    },
     Done,
     /// QEMU exited without exit/error/done; the string is the tail of
     /// vm.log, formatted for appending to a message.
@@ -713,7 +754,13 @@ pub fn run_vm(
     relay: Relay,
     on_started: impl FnOnce(u32) -> Result<()>,
 ) -> Result<Outcome> {
-    run_vm_tracked(store, launch, relay, on_started, Arc::new(Mutex::new(Tracker::default())))
+    run_vm_tracked(
+        store,
+        launch,
+        relay,
+        on_started,
+        Arc::new(Mutex::new(Tracker::default())),
+    )
 }
 
 static TCG_WARNED: AtomicI32 = AtomicI32::new(0);
@@ -729,7 +776,12 @@ fn run_vm_tracked(
     let qemu = vm::require_qemu(launch.arch)?;
     let accel = vm::detect_accel(launch.arch);
     if accel == vm::Accel::Tcg && TCG_WARNED.swap(1, Ordering::Relaxed) == 0 {
-        eprintln!("kire: warning: no hardware virtualization (NVMM); the VM runs under TCG and will be slow");
+        let what = if cfg!(target_os = "linux") {
+            "KVM"
+        } else {
+            "NVMM"
+        };
+        eprintln!("kire: warning: no hardware virtualization ({what}); the VM runs under TCG and will be slow");
     }
     let debug = std::env::var_os("KIRE_VM_DEBUG").is_some();
 
@@ -818,10 +870,7 @@ fn run_vm_tracked(
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     if let Some(status) = child.try_wait()? {
-                        bail!(
-                            "QEMU failed to start ({status}){}",
-                            log_tail(&qemu_log, 15)
-                        );
+                        bail!("QEMU failed to start ({status}){}", log_tail(&qemu_log, 15));
                     }
                     if Instant::now() > deadline {
                         let _ = child.kill();
@@ -877,7 +926,11 @@ fn run_vm_tracked(
         Relay::Log(_) => (false, false, true),
         Relay::Quiet => (false, false, false),
     };
-    let raw = if tty && interactive { RawMode::enable() } else { None };
+    let raw = if tty && interactive {
+        RawMode::enable()
+    } else {
+        None
+    };
     let _stdin_keep = if interactive {
         let ctl = ctl_writer.clone();
         let mut sock = stdin_sock;
@@ -911,7 +964,9 @@ fn run_vm_tracked(
                 if !tty {
                     return;
                 }
-                let Some((rows, cols)) = terminal_size() else { return };
+                let Some((rows, cols)) = terminal_size() else {
+                    return;
+                };
                 json!({"t": "resize", "rows": rows, "cols": cols})
             } else {
                 json!({"t": "signal", "sig": sig})
@@ -1010,8 +1065,16 @@ fn read_ctl(
             }
             "error" => {
                 t.outcome = Some(Outcome::Error {
-                    kind: msg.get("kind").and_then(Value::as_str).unwrap_or("other").into(),
-                    msg: msg.get("msg").and_then(Value::as_str).unwrap_or("error").into(),
+                    kind: msg
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("other")
+                        .into(),
+                    msg: msg
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("error")
+                        .into(),
                 });
             }
             "done" => {
@@ -1044,12 +1107,20 @@ fn serve_api(
         let ctl = ctl.clone();
         let execs = execs.clone();
         std::thread::spawn(move || {
-            let Ok(writer) = client.try_clone() else { return };
+            let Ok(writer) = client.try_clone() else {
+                return;
+            };
             let mut id: Option<String> = None;
             for line in BufReader::new(client).lines() {
                 let Ok(line) = line else { break };
-                let Ok(mut msg) = serde_json::from_str::<Value>(&line) else { continue };
-                let kind = msg.get("t").and_then(Value::as_str).unwrap_or("").to_string();
+                let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let kind = msg
+                    .get("t")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 match kind.as_str() {
                     "signal" => {
                         let _ = send_line(&ctl, &msg);
@@ -1074,7 +1145,10 @@ fn serve_api(
             // Client went away: hang up its process if it is still running.
             if let Some(id) = id {
                 if execs.lock().unwrap().remove(&id).is_some() {
-                    let _ = send_line(&ctl, &json!({"t": "exec_signal", "id": id, "sig": libc::SIGHUP}));
+                    let _ = send_line(
+                        &ctl,
+                        &json!({"t": "exec_signal", "id": id, "sig": libc::SIGHUP}),
+                    );
                 }
             }
         });
@@ -1148,7 +1222,8 @@ fn copy_to_sink(mut sock: UnixStream, sink: &Sink) {
             }
             Sink::File(file) => {
                 let mut file = file.lock().unwrap();
-                file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(data))
+                file.seek(SeekFrom::End(0))
+                    .and_then(|_| file.write_all(data))
             }
             Sink::Discard => Ok(()),
         };
@@ -1209,7 +1284,8 @@ impl Drop for RawMode {
 }
 
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-const FORWARDED_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGWINCH];
+const FORWARDED_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGWINCH];
 
 extern "C" fn on_signal(sig: libc::c_int) {
     let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
@@ -1243,7 +1319,8 @@ impl SignalForwarder {
         std::thread::spawn(move || {
             let mut byte = 0u8;
             loop {
-                let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+                let n =
+                    unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
                 if n == 1 {
                     if byte == 0 {
                         break;
@@ -1294,7 +1371,11 @@ mod tests {
             let mut guest = guest;
             writeln!(guest, r#"{{"t":"ready"}}"#).unwrap();
             writeln!(guest, r#"{{"t":"log","msg":"hello"}}"#).unwrap();
-            writeln!(guest, r#"{{"t":"exec_out","id":"e1","fd":1,"data":"aGk="}}"#).unwrap();
+            writeln!(
+                guest,
+                r#"{{"t":"exec_out","id":"e1","fd":1,"data":"aGk="}}"#
+            )
+            .unwrap();
             writeln!(guest, r#"{{"t":"exec_exit","id":"e1","code":3}}"#).unwrap();
             writeln!(guest, r#"{{"t":"exit","code":7}}"#).unwrap();
         }
@@ -1303,7 +1384,9 @@ mod tests {
         assert!(execs.lock().unwrap().is_empty());
         assert_eq!(fs::read_to_string(&log).unwrap(), "init: hello\n");
         let mut got = String::new();
-        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
         let mut reader = BufReader::new(&mut client);
         reader.read_line(&mut got).unwrap();
         assert_eq!(got.trim(), r#"{"data":"aGk=","fd":1,"t":"exec_out"}"#);
@@ -1313,13 +1396,25 @@ mod tests {
     #[test]
     fn error_message_outcome() {
         let (mut guest, host) = UnixStream::pair().unwrap();
-        writeln!(guest, r#"{{"t":"error","kind":"notfound","msg":"nope: not found"}}"#).unwrap();
+        writeln!(
+            guest,
+            r#"{{"t":"error","kind":"notfound","msg":"nope: not found"}}"#
+        )
+        .unwrap();
         drop(guest);
         let tracker = Mutex::new(Tracker::default());
-        read_ctl(host, &tracker, &Mutex::new(HashMap::new()), Path::new("/nonexistent"));
+        read_ctl(
+            host,
+            &tracker,
+            &Mutex::new(HashMap::new()),
+            Path::new("/nonexistent"),
+        );
         assert_eq!(
             tracker.lock().unwrap().outcome,
-            Some(Outcome::Error { kind: "notfound".into(), msg: "nope: not found".into() })
+            Some(Outcome::Error {
+                kind: "notfound".into(),
+                msg: "nope: not found".into()
+            })
         );
     }
 }

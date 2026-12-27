@@ -257,12 +257,13 @@ pub fn fetch_kit(store: &Store, arch: Arch) -> Result<Kit> {
         fs::create_dir_all(&unpacked)?;
         let file = fs::File::open(&tarball)?;
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        archive
-            .unpack(&unpacked)
-            .context("unpacking the VM kit")?;
+        archive.unpack(&unpacked).context("unpacking the VM kit")?;
         let version = fs::read_to_string(unpacked.join("VERSION")).unwrap_or_default();
         if version.trim() != VMKIT_VERSION.to_string() {
-            bail!("VM kit says VERSION {:?}, expected {VMKIT_VERSION}", version.trim());
+            bail!(
+                "VM kit says VERSION {:?}, expected {VMKIT_VERSION}",
+                version.trim()
+            );
         }
         kit_in(&unpacked, String::new()).context("VM kit has no kernel and initramfs.gz")?;
         let dest = kit_dir(store, arch);
@@ -293,7 +294,8 @@ pub fn image_disk_path(store: &Store, image_digest: &str) -> Result<PathBuf> {
 /// needing qemu-img.
 pub fn create_qcow2(path: &Path, size: u64, backing: Option<&Path>) -> Result<()> {
     let bytes = qcow2_bytes(size, backing)?;
-    let mut file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut file =
+        fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())
@@ -313,8 +315,10 @@ fn qcow2_bytes(size: u64, backing: Option<&Path>) -> Result<Vec<u8>> {
         bail!("qcow2 disk too large: {size} bytes");
     }
     let mut out = vec![0u8; total_clusters * QCOW2_CLUSTER];
-    let be32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_be_bytes());
-    let be64 = |out: &mut Vec<u8>, at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_be_bytes());
+    let be32 =
+        |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    let be64 =
+        |out: &mut Vec<u8>, at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_be_bytes());
 
     out[0..4].copy_from_slice(b"QFI\xfb");
     be32(&mut out, 4, 3); // version
@@ -547,19 +551,49 @@ pub const MAX_DRIVES: usize = (LAST_SLOT - DISK_SLOT + 1) * 8;
 
 pub fn qemu_args(spec: &VmSpec) -> Result<Vec<String>> {
     if spec.drives.len() > MAX_DRIVES {
-        bail!("too many disks for one VM ({} > {MAX_DRIVES})", spec.drives.len());
+        bail!(
+            "too many disks for one VM ({} > {MAX_DRIVES})",
+            spec.drives.len()
+        );
     }
     let mut args: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| args.extend(items.iter().map(|s| s.to_string()));
-    push(&["-nodefaults", "-no-user-config", "-display", "none", "-no-reboot"]);
+    push(&[
+        "-nodefaults",
+        "-no-user-config",
+        "-display",
+        "none",
+        "-no-reboot",
+    ]);
     let machine = match spec.arch {
         Arch::X86_64 => "q35",
         Arch::Aarch64 => "virt",
     };
-    let cpu = if spec.accel == Accel::Kvm { "host" } else { "max" };
-    push(&["-machine", machine, "-accel", spec.accel.name(), "-cpu", cpu]);
-    push(&["-m", &format!("{}M", spec.memory_mb), "-smp", &spec.cpus.to_string()]);
-    push(&["-kernel", &path_arg(&spec.kernel), "-initrd", &path_arg(&spec.initramfs)]);
+    let cpu = if spec.accel == Accel::Kvm {
+        "host"
+    } else {
+        "max"
+    };
+    push(&[
+        "-machine",
+        machine,
+        "-accel",
+        spec.accel.name(),
+        "-cpu",
+        cpu,
+    ]);
+    push(&[
+        "-m",
+        &format!("{}M", spec.memory_mb),
+        "-smp",
+        &spec.cpus.to_string(),
+    ]);
+    push(&[
+        "-kernel",
+        &path_arg(&spec.kernel),
+        "-initrd",
+        &path_arg(&spec.initramfs),
+    ]);
     let mut append = String::from("console=hvc0 quiet panic=-1 rdinit=/init");
     if spec.debug {
         append = match spec.arch {
@@ -603,7 +637,10 @@ pub fn qemu_args(spec: &VmSpec) -> Result<Vec<String>> {
     }
     push(&[
         "-chardev",
-        &format!("file,id=con,path={},append=on", drive_path(&spec.console_log)),
+        &format!(
+            "file,id=con,path={},append=on",
+            drive_path(&spec.console_log)
+        ),
         "-device",
         "virtconsole,bus=vser0.0,chardev=con",
     ]);
@@ -616,7 +653,12 @@ pub fn qemu_args(spec: &VmSpec) -> Result<Vec<String>> {
                 port.proto, port.host_ip, port.host_port, port.container_port
             ));
         }
-        push(&["-netdev", &netdev, "-device", "virtio-net-pci,netdev=n0,addr=0x03"]);
+        push(&[
+            "-netdev",
+            &netdev,
+            "-device",
+            "virtio-net-pci,netdev=n0,addr=0x03",
+        ]);
     }
     push(&["-device", "virtio-rng-pci,addr=0x04"]);
     Ok(args)
@@ -662,11 +704,17 @@ mod tests {
         let bytes = qcow2_bytes(IMAGE_DISK_SIZE, None).unwrap();
         assert_eq!(&bytes[..4], b"QFI\xfb");
         assert_eq!(bytes.len(), 4 * 65536);
-        assert_eq!(u64::from_be_bytes(bytes[24..32].try_into().unwrap()), 64 << 30);
+        assert_eq!(
+            u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+            64 << 30
+        );
         assert_eq!(u32::from_be_bytes(bytes[36..40].try_into().unwrap()), 128);
         assert_eq!(u64::from_be_bytes(bytes[8..16].try_into().unwrap()), 0);
         // refcounts of the 4 metadata clusters
-        assert_eq!(&bytes[2 * 65536..2 * 65536 + 10], &[0, 1, 0, 1, 0, 1, 0, 1, 0, 0]);
+        assert_eq!(
+            &bytes[2 * 65536..2 * 65536 + 10],
+            &[0, 1, 0, 1, 0, 1, 0, 1, 0, 0]
+        );
 
         let backed = qcow2_bytes(1 << 30, Some(Path::new("/a/linux.qcow2"))).unwrap();
         let off = u64::from_be_bytes(backed[8..16].try_into().unwrap()) as usize;
@@ -680,10 +728,18 @@ mod tests {
     fn publish_parsing() {
         assert_eq!(
             parse_publish("8080:80").unwrap(),
-            PortMap { proto: "tcp".into(), host_ip: "".into(), host_port: 8080, container_port: 80 }
+            PortMap {
+                proto: "tcp".into(),
+                host_ip: "".into(),
+                host_port: 8080,
+                container_port: 80
+            }
         );
         let udp = parse_publish("127.0.0.1:53:53/udp").unwrap();
-        assert_eq!((udp.proto.as_str(), udp.host_ip.as_str()), ("udp", "127.0.0.1"));
+        assert_eq!(
+            (udp.proto.as_str(), udp.host_ip.as_str()),
+            ("udp", "127.0.0.1")
+        );
         assert!(parse_publish("80").is_err());
         assert!(parse_publish("0:80").is_err());
         assert!(parse_publish("1:2/sctp").is_err());
@@ -709,8 +765,16 @@ mod tests {
             kernel: "/k/kernel".into(),
             initramfs: "/k/initramfs.gz".into(),
             drives: vec![
-                Drive { path: "/c/disk.qcow2".into(), format: "qcow2", readonly: false },
-                Drive { path: "/c/config,raw".into(), format: "raw", readonly: true },
+                Drive {
+                    path: "/c/disk.qcow2".into(),
+                    format: "qcow2",
+                    readonly: false,
+                },
+                Drive {
+                    path: "/c/config,raw".into(),
+                    format: "raw",
+                    readonly: true,
+                },
             ],
             sock_dir: "/r".into(),
             console_log: "/c/vm.log".into(),
@@ -720,10 +784,13 @@ mod tests {
         let args = qemu_args(&spec).unwrap().join(" ");
         assert!(args.contains("-machine q35 -accel nvmm -cpu max"), "{args}");
         assert!(args.contains("-m 512M -smp 2"));
-        assert!(args.contains(
-            "-drive if=none,id=vda,file=/c/disk.qcow2,format=qcow2,file.locking=off \
+        assert!(
+            args.contains(
+                "-drive if=none,id=vda,file=/c/disk.qcow2,format=qcow2,file.locking=off \
              -device virtio-blk-pci,drive=vda,addr=0x08.0,multifunction=on"
-        ), "{args}");
+            ),
+            "{args}"
+        );
         assert!(args.contains(
             "-drive if=none,id=vdb,file=/c/config,,raw,format=raw,file.locking=off,readonly=on \
              -device virtio-blk-pci,drive=vdb,addr=0x08.1"
