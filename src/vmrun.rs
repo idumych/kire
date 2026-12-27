@@ -451,14 +451,16 @@ pub fn run_dir(store: &Store, id: &str) -> PathBuf {
 
 /// `<container>/run.lock` is held by the process that runs a Linux
 /// container (the supervisor, or a foreground `kire run`) from start until
-/// it has saved the final state, volume copy-back included. None: held.
-pub fn lock_container(dir: &Path) -> Result<Option<vm::FileLock>> {
-    vm::FileLock::try_exclusive(&dir.join("run.lock"))
+/// it has saved the final state, volume copy-back included. For stop and rm:
+/// never creates the file (a `--rm` supervisor may be deleting the
+/// directory); Missing means the container never ran or is gone.
+pub fn lock_container(dir: &Path) -> Result<vm::TryLock> {
+    vm::FileLock::try_exclusive_existing(&dir.join("run.lock"))
 }
 
-/// `lock_container`, with an error if the container is in use.
+/// Take the run lock to start the container, with an error if it is in use.
 pub fn claim_container(dir: &Path, name: &str) -> Result<vm::FileLock> {
-    lock_container(dir)?.with_context(|| {
+    vm::FileLock::try_exclusive(&dir.join("run.lock"))?.with_context(|| {
         format!("container {name} is running or still writing its volumes back; stop it first")
     })
 }
@@ -746,17 +748,17 @@ pub fn stop(
         if !dir.exists() {
             break None; // --rm: the supervisor removed it
         }
-        let lock = lock_container(dir)?;
-        if lock.is_some() && !vm_alive {
+        let lock = match lock_container(dir)? {
+            vm::TryLock::Locked(lock) => Some(lock),
+            vm::TryLock::Missing => None,
+            vm::TryLock::Busy => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue_waiting(&mut waiting_since, &mut told, vm_alive, &current.name);
+                continue;
+            }
+        };
+        if !vm_alive {
             break lock;
-        }
-        let since = waiting_since.get_or_insert_with(Instant::now);
-        if !vm_alive && !told && since.elapsed() > Duration::from_secs(2) {
-            eprintln!(
-                "kire: waiting for container {} to write its volumes back",
-                current.name
-            );
-            told = true;
         }
         drop(lock);
         std::thread::sleep(Duration::from_millis(50));
@@ -779,6 +781,15 @@ pub fn stop(
         container::save_state(dir, &current)?;
     }
     Ok(current)
+}
+
+/// Say once, after 2 s, that stop is waiting for the supervisor.
+fn continue_waiting(since: &mut Option<Instant>, told: &mut bool, vm_alive: bool, name: &str) {
+    let since = since.get_or_insert_with(Instant::now);
+    if !vm_alive && !*told && since.elapsed() > Duration::from_secs(2) {
+        eprintln!("kire: waiting for container {name} to write its volumes back");
+        *told = true;
+    }
 }
 
 fn api_send(store: &Store, id: &str, msg: &Value) -> Result<()> {
@@ -1113,12 +1124,12 @@ fn run_vm_tracked(
     let stdout_sock = streams.pop().unwrap();
     let ctl_sock = streams.pop().unwrap();
 
-    let ctl_writer = Arc::new(Mutex::new(ctl_sock.try_clone()?));
+    let ctl_writer = Ctl::new(ctl_sock.try_clone()?);
     let execs: SharedExecs = Arc::default();
 
     // Clients of `kire exec` and `kire stop`: listening before the state
-    // says "running", so they always find the socket. (QEMU holds bytes for
-    // a port until the guest opens it, so nothing sent early is lost.)
+    // says "running", so they always find the socket. What they send waits
+    // in Ctl until the guest is ready.
     let api_path = launch.run_dir.join("api.sock");
     if !matches!(relay, Relay::Quiet) {
         let listener = UnixListener::bind(&api_path)?;
@@ -1145,7 +1156,8 @@ fn run_vm_tracked(
         let tracker = tracker.clone();
         let execs = execs.clone();
         let vm_log = vm_log.clone();
-        std::thread::spawn(move || read_ctl(ctl_sock, &tracker, &execs, &vm_log))
+        let ctl = ctl_writer.clone();
+        std::thread::spawn(move || read_ctl(ctl_sock, &ctl, &tracker, &execs, &vm_log))
     };
 
     // Keep vm.log (kernel console and init's log lines) bounded.
@@ -1179,7 +1191,8 @@ fn run_vm_tracked(
         let mut sock = stdin_sock.try_clone()?;
         let tracker = tracker.clone();
         std::thread::spawn(move || {
-            // QEMU drops bytes written before the guest opened kire.stdin.
+            // Like ctl writes, stdin waits for the guest's ports to be open
+            // (QEMU holds earlier bytes only while our socket stays open).
             while !tracker.lock().unwrap().ready {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1201,7 +1214,7 @@ fn run_vm_tracked(
                     Err(_) => break,
                 }
             }
-            let _ = send_line(&ctl, &json!({"t": "stdin_eof", "bytes": total}));
+            let _ = send_ctl(&ctl, &json!({"t": "stdin_eof", "bytes": total}));
         });
         stdin_sock
     } else {
@@ -1233,7 +1246,7 @@ fn run_vm_tracked(
             } else {
                 json!({"t": "signal", "sig": sig})
             };
-            let _ = send_line(&ctl, &msg);
+            let _ = send_ctl(&ctl, &msg);
         })?)
     } else {
         // Unpack VMs: ^C stops the VM, so the caller can clean up its
@@ -1347,6 +1360,54 @@ fn send_line(stream: &Arc<Mutex<UnixStream>>, msg: &Value) -> std::io::Result<()
     stream.lock().unwrap().write_all(line.as_bytes())
 }
 
+/// Most bytes of ctl messages held back until the guest is ready.
+const CTL_PENDING_MAX: usize = 16 << 20;
+
+/// The host end of kire.ctl. Messages wait until the guest has sent
+/// `ready` (it has opened its ports): QEMU holds bytes for a port the guest
+/// has not opened only while our socket stays open, so we don't lean on it.
+struct Ctl {
+    stream: UnixStream,
+    ready: bool,
+    pending: Vec<u8>,
+}
+
+type SharedCtl = Arc<Mutex<Ctl>>;
+
+impl Ctl {
+    fn new(stream: UnixStream) -> SharedCtl {
+        Arc::new(Mutex::new(Ctl {
+            stream,
+            ready: false,
+            pending: Vec::new(),
+        }))
+    }
+}
+
+fn send_ctl(ctl: &SharedCtl, msg: &Value) -> std::io::Result<()> {
+    let mut line = msg.to_string();
+    line.push('\n');
+    let mut ctl = ctl.lock().unwrap();
+    if ctl.ready {
+        return ctl.stream.write_all(line.as_bytes());
+    }
+    if ctl.pending.len() + line.len() > CTL_PENDING_MAX {
+        return Err(std::io::Error::other("the VM is not ready"));
+    }
+    ctl.pending.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
+/// The guest is ready: send what waited.
+fn ctl_ready(ctl: &SharedCtl) {
+    let mut ctl = ctl.lock().unwrap();
+    if !ctl.ready {
+        let pending = std::mem::take(&mut ctl.pending);
+        let _ = ctl.stream.write_all(&pending);
+        ctl.ready = true;
+    }
+}
+
 /// Longest line read from the guest's ctl port, an api client or the
 /// supervisor; longer ones are skipped.
 const MAX_LINE: usize = 1 << 20;
@@ -1388,14 +1449,31 @@ fn read_line_capped<R: BufRead>(
     }
 }
 
-/// Messages queued for one exec client before it counts as stuck (a paused
-/// `kire exec c cat big | less`): about 90 MB of output. A stuck client is
-/// disconnected rather than stalling the ctl channel for everyone.
-const EXEC_QUEUE: usize = 4096;
+/// Output bytes queued for one exec client before it counts as stuck (a
+/// paused `kire exec c cat big | less`). A stuck client is disconnected
+/// rather than stalling the ctl channel for everyone.
+const EXEC_QUEUE_BYTES: usize = 16 << 20;
 
 struct ExecClient {
-    queue: std::sync::mpsc::SyncSender<String>,
+    queue: std::sync::mpsc::Sender<String>,
+    /// Bytes in `queue` not written to the client yet.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
     stream: UnixStream,
+}
+
+impl ExecClient {
+    /// Queue a line; false if the client already has too much unread.
+    fn push(&self, line: String) -> bool {
+        let len = line.len();
+        if self.queued.load(Ordering::Relaxed) + len > EXEC_QUEUE_BYTES {
+            return false;
+        }
+        self.queued.fetch_add(len, Ordering::Relaxed);
+        // A closed queue: the client's writer is gone; its api thread
+        // cleans up.
+        let _ = self.queue.send(line);
+        true
+    }
 }
 
 /// The `kire exec` clients of a VM, by exec id.
@@ -1418,18 +1496,22 @@ impl Execs {
         let (Ok(mut out), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else {
             return false;
         };
-        let (queue, lines) = std::sync::mpsc::sync_channel::<String>(EXEC_QUEUE);
+        let (queue, lines) = std::sync::mpsc::channel::<String>();
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = queued.clone();
         std::thread::spawn(move || {
             for line in lines {
                 if out.write_all(line.as_bytes()).is_err() {
                     break;
                 }
+                written.fetch_sub(line.len(), Ordering::Relaxed);
             }
         });
         self.clients.insert(
             id.to_string(),
             ExecClient {
                 queue,
+                queued,
                 stream: handle,
             },
         );
@@ -1445,7 +1527,13 @@ impl Execs {
     }
 }
 
-fn read_ctl(sock: UnixStream, tracker: &Mutex<Tracker>, execs: &Mutex<Execs>, vm_log: &Path) {
+fn read_ctl(
+    sock: UnixStream,
+    ctl: &SharedCtl,
+    tracker: &Mutex<Tracker>,
+    execs: &Mutex<Execs>,
+    vm_log: &Path,
+) {
     let mut reader = BufReader::new(sock);
     let mut buf = Vec::new();
     while let Ok(Some(complete)) = read_line_capped(&mut reader, &mut buf, MAX_LINE) {
@@ -1472,9 +1560,7 @@ fn read_ctl(sock: UnixStream, tracker: &Mutex<Tracker>, execs: &Mutex<Execs>, vm
                     obj.remove("id");
                 }
                 // Never block here: the client's own thread does the writing.
-                if let Err(std::sync::mpsc::TrySendError::Full(_)) =
-                    client.queue.try_send(format!("{forwarded}\n"))
-                {
+                if !client.push(format!("{forwarded}\n")) {
                     stuck = true;
                     // Its api thread sees the hang-up and sends the process SIGHUP.
                     let _ = client.stream.shutdown(std::net::Shutdown::Both);
@@ -1507,7 +1593,10 @@ fn read_ctl(sock: UnixStream, tracker: &Mutex<Tracker>, execs: &Mutex<Execs>, vm
                         .into(),
                 });
             }
-            "ready" => t.ready = true,
+            "ready" => {
+                ctl_ready(ctl);
+                t.ready = true;
+            }
             // vm_log is <container>/logs/vm.log: see writeback_marker.
             "writeback" => {
                 let _ = File::create(vm_log.with_file_name("writeback"));
@@ -1531,7 +1620,7 @@ fn read_ctl(sock: UnixStream, tracker: &Mutex<Tracker>, execs: &Mutex<Execs>, vm
 
 /// One line-JSON client per connection: `{"t":"exec",...}` then
 /// exec_stdin/exec_stdin_eof/exec_signal, or a single `{"t":"signal"}`.
-fn serve_api(listener: UnixListener, ctl: Arc<Mutex<UnixStream>>, execs: SharedExecs) {
+fn serve_api(listener: UnixListener, ctl: SharedCtl, execs: SharedExecs) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     for client in listener.incoming() {
         let Ok(client) = client else { continue };
@@ -1558,13 +1647,13 @@ fn serve_api(listener: UnixListener, ctl: Arc<Mutex<UnixStream>>, execs: SharedE
                     .to_string();
                 match kind.as_str() {
                     "signal" => {
-                        let _ = send_line(&ctl, &msg);
+                        let _ = send_ctl(&ctl, &msg);
                     }
                     "exec" if id.is_none() => {
                         let new_id = format!("e{}", NEXT.fetch_add(1, Ordering::Relaxed));
                         let added = execs.lock().unwrap().add(&new_id, &writer);
                         msg["id"] = json!(new_id);
-                        if !added || send_line(&ctl, &msg).is_err() {
+                        if !added || send_ctl(&ctl, &msg).is_err() {
                             execs.lock().unwrap().clients.remove(&new_id);
                             let reply =
                                 json!({"t": "error", "msg": "the container is not running"});
@@ -1576,7 +1665,7 @@ fn serve_api(listener: UnixListener, ctl: Arc<Mutex<UnixStream>>, execs: SharedE
                     "exec_stdin" | "exec_stdin_eof" | "exec_signal" => {
                         if let Some(id) = &id {
                             msg["id"] = json!(id);
-                            let _ = send_line(&ctl, &msg);
+                            let _ = send_ctl(&ctl, &msg);
                         }
                     }
                     _ => {}
@@ -1588,7 +1677,7 @@ fn serve_api(listener: UnixListener, ctl: Arc<Mutex<UnixStream>>, execs: SharedE
                 let mut execs = execs.lock().unwrap();
                 if !execs.closed && execs.clients.remove(&id).is_some() {
                     drop(execs);
-                    let _ = send_line(
+                    let _ = send_ctl(
                         &ctl,
                         &json!({"t": "exec_signal", "id": id, "sig": libc::SIGHUP}),
                     );
@@ -1801,6 +1890,57 @@ impl Drop for SignalForwarder {
 mod tests {
     use super::*;
 
+    fn dummy_ctl() -> SharedCtl {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        std::mem::forget(theirs);
+        Ctl::new(ours)
+    }
+
+    #[test]
+    fn ctl_writes_wait_for_ready() {
+        let (ours, mut guest_port) = UnixStream::pair().unwrap();
+        let ctl = Ctl::new(ours);
+        send_ctl(&ctl, &json!({"t": "signal", "sig": 15})).unwrap();
+        guest_port.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 256];
+        assert!(guest_port.read(&mut buf).is_err(), "nothing before ready");
+        // The guest says ready on its ctl port: the queued message goes out,
+        // later ones go straight through.
+        let (mut guest_ctl, host_ctl) = UnixStream::pair().unwrap();
+        writeln!(guest_ctl, r#"{{"t":"ready"}}"#).unwrap();
+        drop(guest_ctl);
+        let tracker = Mutex::new(Tracker::default());
+        read_ctl(
+            host_ctl,
+            &ctl,
+            &tracker,
+            &Mutex::new(Execs::default()),
+            Path::new("/nonexistent"),
+        );
+        assert!(tracker.lock().unwrap().ready);
+        send_ctl(&ctl, &json!({"t": "signal", "sig": 2})).unwrap();
+        guest_port.set_nonblocking(false).unwrap();
+        guest_port
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(guest_port);
+        let mut lines = String::new();
+        reader.read_line(&mut lines).unwrap();
+        reader.read_line(&mut lines).unwrap();
+        assert_eq!(
+            lines,
+            "{\"sig\":15,\"t\":\"signal\"}\n{\"sig\":2,\"t\":\"signal\"}\n"
+        );
+        // Before ready, a flood is refused rather than buffered without end.
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let early = Ctl::new(ours);
+        let big = json!({"t": "exec_stdin", "data": "x".repeat(1 << 20)});
+        let sent = (0..40)
+            .take_while(|_| send_ctl(&early, &big).is_ok())
+            .count();
+        assert!(sent < 17, "{sent}");
+    }
+
     #[test]
     fn ctl_messages_set_outcome_and_route_exec_output() {
         let (guest, host) = UnixStream::pair().unwrap();
@@ -1822,7 +1962,7 @@ mod tests {
             writeln!(guest, r#"{{"t":"exec_exit","id":"e1","code":3}}"#).unwrap();
             writeln!(guest, r#"{{"t":"exit","code":7}}"#).unwrap();
         }
-        read_ctl(host, &tracker, &execs, &log);
+        read_ctl(host, &dummy_ctl(), &tracker, &execs, &log);
         assert_eq!(tracker.lock().unwrap().outcome, Some(Outcome::Exit(7)));
         assert!(execs.lock().unwrap().clients.is_empty());
         assert_eq!(fs::read_to_string(&log).unwrap(), "init: hello\n");
@@ -1848,6 +1988,7 @@ mod tests {
         let tracker = Mutex::new(Tracker::default());
         read_ctl(
             host,
+            &dummy_ctl(),
             &tracker,
             &Mutex::new(Execs::default()),
             Path::new("/nonexistent"),
@@ -1896,7 +2037,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let mut guest = guest;
             let chunk = "A".repeat(20000);
-            for _ in 0..(EXEC_QUEUE + 200) {
+            for _ in 0..(EXEC_QUEUE_BYTES / 20000 + 200) {
                 let line = format!(r#"{{"t":"exec_out","id":"e1","fd":1,"data":"{chunk}"}}"#);
                 writeln!(guest, "{line}").unwrap();
             }
@@ -1906,7 +2047,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let log = std::env::temp_dir().join(format!("kire-vmlog-{}", util::random_hex(4)));
         std::thread::spawn(move || {
-            read_ctl(host, &tracker, &execs, &log);
+            read_ctl(host, &dummy_ctl(), &tracker, &execs, &log);
             let _ = done_tx.send(tracker.lock().unwrap().outcome.clone());
         });
         let outcome = done_rx
@@ -1981,11 +2122,14 @@ mod tests {
         end_lock_handover();
         drop(lock);
         assert!(
-            lock_container(&dir).unwrap().is_none(),
+            matches!(lock_container(&dir).unwrap(), vm::TryLock::Busy),
             "the adopted copy holds it"
         );
         drop(adopted);
-        assert!(lock_container(&dir).unwrap().is_some());
+        assert!(matches!(
+            lock_container(&dir).unwrap(),
+            vm::TryLock::Locked(_)
+        ));
         // A descriptor of some other file is not taken.
         let other = File::open("/dev/null").unwrap();
         use std::os::fd::AsRawFd;

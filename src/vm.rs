@@ -343,19 +343,23 @@ pub fn fetch_kit(store: &Store, arch: Arch) -> Result<Kit> {
 pub struct FileLock(fs::File);
 
 impl FileLock {
-    fn open(path: &Path) -> Result<fs::File> {
+    fn open(path: &Path, create: bool) -> std::io::Result<fs::File> {
         fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .open(path)
-            .with_context(|| format!("opening lock file {}", path.display()))
     }
 
     fn take(path: &Path, op: libc::c_int) -> Result<Option<FileLock>> {
+        let file = Self::open(path, true)
+            .with_context(|| format!("opening lock file {}", path.display()))?;
+        Self::lock(file, path, op)
+    }
+
+    fn lock(file: fs::File, path: &Path, op: libc::c_int) -> Result<Option<FileLock>> {
         use std::os::fd::AsRawFd;
-        let file = Self::open(path)?;
         loop {
             if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
                 return Ok(Some(FileLock(file)));
@@ -364,6 +368,8 @@ impl FileLock {
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
                 Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => return Ok(None),
+                // POSIX also allows EACCES for a lock held elsewhere.
+                Some(libc::EACCES) if op & libc::LOCK_NB != 0 => return Ok(None),
                 _ => return Err(err).with_context(|| format!("locking {}", path.display())),
             }
         }
@@ -384,6 +390,21 @@ impl FileLock {
         Self::take(path, libc::LOCK_EX | libc::LOCK_NB)
     }
 
+    /// `try_exclusive` on a lock file that must already exist: never creates
+    /// one (in a directory another process may be deleting).
+    pub fn try_exclusive_existing(path: &Path) -> Result<TryLock> {
+        match Self::open(path, false) {
+            Ok(file) => Ok(
+                match Self::lock(file, path, libc::LOCK_EX | libc::LOCK_NB)? {
+                    Some(lock) => TryLock::Locked(lock),
+                    None => TryLock::Busy,
+                },
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TryLock::Missing),
+            Err(err) => Err(err).with_context(|| format!("opening lock file {}", path.display())),
+        }
+    }
+
     pub fn file(&self) -> &fs::File {
         &self.0
     }
@@ -393,6 +414,15 @@ impl FileLock {
     pub fn from_file(file: fs::File) -> FileLock {
         FileLock(file)
     }
+}
+
+/// What `FileLock::try_exclusive_existing` found.
+pub enum TryLock {
+    Locked(FileLock),
+    /// Someone else holds it.
+    Busy,
+    /// No lock file: nobody has used it (or it is being deleted).
+    Missing,
 }
 
 // ---------------------------------------------------------------- disks
@@ -907,7 +937,33 @@ mod tests {
         let other = FileLock::shared(&path).unwrap();
         drop((shared, other));
         assert!(FileLock::try_exclusive(&path).unwrap().is_some());
-        let _ = fs::remove_file(path);
+        let held = FileLock::try_exclusive(&path).unwrap().unwrap();
+        assert!(matches!(
+            FileLock::try_exclusive_existing(&path).unwrap(),
+            TryLock::Busy
+        ));
+        drop(held);
+        assert!(matches!(
+            FileLock::try_exclusive_existing(&path).unwrap(),
+            TryLock::Locked(_)
+        ));
+        let _ = fs::remove_file(&path);
+        assert!(matches!(
+            FileLock::try_exclusive_existing(&path).unwrap(),
+            TryLock::Missing
+        ));
+        assert!(!path.exists(), "must not create the lock file");
+    }
+
+    /// The kit this kire pins must be the one vm/ builds. Ignored until the
+    /// lead tags vmkit-2 and bumps VMKIT_VERSION (and the checksums) to it.
+    #[test]
+    #[ignore]
+    fn pinned_kit_version_matches_vm_version() {
+        assert_eq!(
+            VMKIT_VERSION.to_string(),
+            include_str!("../vm/VERSION").trim()
+        );
     }
 
     #[test]

@@ -820,6 +820,21 @@ pub fn vm_fetch(store: &Store) -> Result<()> {
 /// a build) and check that no container uses it. Hold the lock while
 /// deleting the disk.
 fn lock_unused_image_disk(store: &Store, image: &ImageRecord) -> Result<vm::FileLock> {
+    let in_use = |store: &Store| -> Result<()> {
+        if let Some((_, state)) = container::list_states(store)?
+            .into_iter()
+            .find(|(_, state)| state.is_vm() && state.image_digest == image.digest)
+        {
+            bail!(
+                "image {} is used by container {}; remove the container first",
+                image.short_digest(),
+                state.name
+            );
+        }
+        Ok(())
+    };
+    // Name the container if there is one ...
+    in_use(store)?;
     let disk = vm::image_disk_path(store, &image.digest)?;
     let users = vmrun::image_disk_users_lock(&disk);
     let lock = vm::FileLock::try_exclusive(&users)?.with_context(|| {
@@ -828,18 +843,9 @@ fn lock_unused_image_disk(store: &Store, image: &ImageRecord) -> Result<vm::File
             image.short_digest()
         )
     })?;
-    // Checked under the lock: a container being created holds it until its
-    // state is saved.
-    if let Some((_, state)) = container::list_states(store)?
-        .into_iter()
-        .find(|(_, state)| state.is_vm() && state.image_digest == image.digest)
-    {
-        bail!(
-            "image {} is used by container {}; remove the container first",
-            image.short_digest(),
-            state.name
-        );
-    }
+    // ... and check again under the lock: a container being created holds
+    // it until its state is saved.
+    in_use(store)?;
     Ok(lock)
 }
 
