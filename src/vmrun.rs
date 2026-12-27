@@ -167,11 +167,87 @@ pub fn create(
 // image disks (unpack mode)
 // ======================================================================
 
+/// Held shared by every kire process that uses an image disk (until it
+/// exits), exclusively by `kire vm prune` while it deletes one.
+pub fn image_disk_users_lock(disk: &Path) -> PathBuf {
+    disk.with_file_name("linux.qcow2.users")
+}
+
+/// Held while the image disk is being made.
+fn image_disk_make_lock(disk: &Path) -> PathBuf {
+    disk.with_file_name("linux.qcow2.lock")
+}
+
+/// The lock for making `disk`, if nobody is making it now.
+pub fn try_lock_image_disk_making(disk: &Path) -> Result<Option<vm::FileLock>> {
+    vm::FileLock::try_exclusive(&image_disk_make_lock(disk))
+}
+
+/// Unfinished disks of interrupted unpacks (`linux.qcow2.tmp-*`) next to `disk`.
+pub fn image_disk_leftovers(disk: &Path) -> Vec<PathBuf> {
+    let Some(dir) = disk.parent() else {
+        return Vec::new();
+    };
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("linux.qcow2.tmp-")
+                })
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Locks this process keeps until it exits (see `ensure_image_disk`).
+static HELD_LOCKS: Mutex<Vec<vm::FileLock>> = Mutex::new(Vec::new());
+
+/// The filesystem UUID for an image's disk: the first 16 bytes of its
+/// manifest digest with version/variant bits set, so that making the disk
+/// again gives the same filesystem identity.
+fn disk_uuid(digest: &str) -> Option<String> {
+    let hex = digest.rsplit(':').next()?;
+    if hex.len() < 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut h: Vec<u8> = hex[..32].to_ascii_lowercase().into_bytes();
+    // RFC 9562 version 8 (custom) and variant 10.
+    h[12] = b'8';
+    let variant = u8::from_str_radix(std::str::from_utf8(&h[16..17]).ok()?, 16).ok()?;
+    h[16] = b"89ab"[(variant & 3) as usize];
+    let h = String::from_utf8(h).ok()?;
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
 /// `<store>/images/<hex>/linux.qcow2`, made by an unpack VM the first time.
+/// Containers' disks and build disks refer to it by path, so it is made once
+/// (one kire at a time, under a lock) and never replaced; this process keeps
+/// `kire vm prune` away from it until it exits.
 pub fn ensure_image_disk(store: &Store, image: &ImageRecord) -> Result<PathBuf> {
     let path = vm::image_disk_path(store, &image.digest)?;
+    let users = vm::FileLock::shared(&image_disk_users_lock(&path))?;
+    HELD_LOCKS.lock().unwrap().push(users);
     if path.is_file() {
         return Ok(path);
+    }
+    let _making = vm::FileLock::exclusive(&image_disk_make_lock(&path))?;
+    if path.is_file() {
+        // Another kire made it while we waited.
+        return Ok(path);
+    }
+    for leftover in image_disk_leftovers(&path) {
+        let _ = fs::remove_file(leftover);
     }
     let arch = vm::linux_image_arch(&image.config)?;
     let mut layers = Vec::new();
@@ -188,7 +264,8 @@ pub fn ensure_image_disk(store: &Store, image: &ImageRecord) -> Result<PathBuf> 
         layers.len()
     );
     let tmp = path.with_file_name(format!("linux.qcow2.tmp-{}", util::random_hex(4)));
-    let result = unpack_to_disk(store, arch, &tmp, None, &layers)
+    let uuid = disk_uuid(&image.digest);
+    let result = unpack_layers(store, arch, &tmp, None, &layers, uuid)
         .and_then(|()| fs::rename(&tmp, &path).context("installing the image disk"));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -206,6 +283,17 @@ pub fn unpack_to_disk(
     backing: Option<&Path>,
     layers: &[(PathBuf, String)],
 ) -> Result<()> {
+    unpack_layers(store, arch, out, backing, layers, None)
+}
+
+fn unpack_layers(
+    store: &Store,
+    arch: Arch,
+    out: &Path,
+    backing: Option<&Path>,
+    layers: &[(PathBuf, String)],
+    uuid: Option<String>,
+) -> Result<()> {
     vm::create_qcow2(out, vm::IMAGE_DISK_SIZE, backing)?;
     let mut extra = Vec::new();
     let mut entries = Vec::new();
@@ -217,7 +305,11 @@ pub fn unpack_to_disk(
             readonly: true,
         });
     }
-    let config = json!({"mode": "unpack", "layers": entries, "mkfs": backing.is_none()});
+    let mut config = json!({"mode": "unpack", "layers": entries, "mkfs": backing.is_none()});
+    if let Some(uuid) = uuid {
+        // Kits that know it make the filesystem with this UUID and hash seed.
+        config["uuid"] = json!(uuid);
+    }
     let work = TempDir::new(store, "unpack")?;
     let launch = Launch {
         arch,
@@ -234,7 +326,11 @@ pub fn unpack_to_disk(
         work_dir: work.0.clone(),
         run_dir: work.0.join("run"),
     };
-    match run_vm(store, &launch, Relay::Quiet, |_| Ok(()))? {
+    let outcome = run_vm(store, &launch, Relay::Quiet, |_| Ok(()))?;
+    if INTERRUPTED.swap(false, Ordering::Relaxed) {
+        bail!("interrupted");
+    }
+    match outcome {
         Outcome::Done => Ok(()),
         Outcome::Error { msg, .. } => bail!("unpacking the image failed: {msg}"),
         Outcome::Exit(code) => bail!("unpacking the image failed (code {code})"),
@@ -286,7 +382,12 @@ pub fn run_foreground(
     }
 }
 
-struct TempDir(PathBuf);
+/// `<store>/tmp/<prefix>-*` work directory of an unpack or build VM, locked
+/// while in use so `kire vm prune` can clean up ones left by a killed kire.
+struct TempDir(PathBuf, #[allow(dead_code)] vm::FileLock);
+
+pub const TEMP_DIR_PREFIXES: [&str; 2] = ["unpack-", "vm-"];
+pub const TEMP_DIR_LOCK: &str = "in-use.lock";
 
 impl TempDir {
     fn new(store: &Store, prefix: &str) -> Result<TempDir> {
@@ -296,7 +397,8 @@ impl TempDir {
             .tmp_dir()
             .join(format!("{prefix}-{}", util::random_hex(4)));
         fs::create_dir_all(&dir)?;
-        Ok(TempDir(dir))
+        let lock = vm::FileLock::exclusive(&dir.join(TEMP_DIR_LOCK))?;
+        Ok(TempDir(dir, lock))
     }
 }
 
@@ -347,6 +449,62 @@ pub fn run_dir(store: &Store, id: &str) -> PathBuf {
     store.root.join("run").join(id)
 }
 
+/// `<container>/run.lock` is held by the process that runs a Linux
+/// container (the supervisor, or a foreground `kire run`) from start until
+/// it has saved the final state, volume copy-back included. None: held.
+pub fn lock_container(dir: &Path) -> Result<Option<vm::FileLock>> {
+    vm::FileLock::try_exclusive(&dir.join("run.lock"))
+}
+
+/// `lock_container`, with an error if the container is in use.
+pub fn claim_container(dir: &Path, name: &str) -> Result<vm::FileLock> {
+    lock_container(dir)?.with_context(|| {
+        format!("container {name} is running or still writing its volumes back; stop it first")
+    })
+}
+
+const RUN_LOCK_FD_ENV: &str = "KIRE_RUN_LOCK_FD";
+
+/// Let the supervisor spawned next inherit `lock` (it reads the descriptor
+/// number from the environment); call `end_lock_handover` after spawning.
+pub fn begin_lock_handover(lock: &vm::FileLock) {
+    use std::os::fd::AsRawFd;
+    let fd = lock.file().as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+    }
+    std::env::set_var(RUN_LOCK_FD_ENV, fd.to_string());
+}
+
+pub fn end_lock_handover() {
+    std::env::remove_var(RUN_LOCK_FD_ENV);
+}
+
+/// The run lock handed over by `kire start`, if this process got it.
+fn inherited_lock(dir: &Path) -> Option<vm::FileLock> {
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::os::unix::fs::MetadataExt;
+    let fd: libc::c_int = std::env::var(RUN_LOCK_FD_ENV).ok()?.parse().ok()?;
+    std::env::remove_var(RUN_LOCK_FD_ENV);
+    if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return None;
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let expected = fs::metadata(dir.join("run.lock")).ok();
+    let same = match (file.metadata().ok(), expected) {
+        (Some(a), Some(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    if !same {
+        // Not ours: leave the descriptor alone.
+        let _ = file.into_raw_fd();
+        return None;
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    Some(vm::FileLock::from_file(file))
+}
+
 /// `kire run` without -d: this process is the supervisor.
 pub fn start_foreground(
     store: &Store,
@@ -368,6 +526,10 @@ pub fn start_foreground(
 
 /// `kire __supervise` for a Linux container (detached runs).
 pub fn supervise(store: &Store, dir: &Path, mut state: ContainerState) -> Result<i32> {
+    let _lock = match inherited_lock(dir) {
+        Some(lock) => lock,
+        None => claim_container(dir, &state.name)?,
+    };
     run_container(
         store,
         dir,
@@ -537,38 +699,68 @@ fn writeback_marker(dir: &Path) -> PathBuf {
     dir.join("logs").join("writeback")
 }
 
-/// `kire stop` for a Linux container: ask init to signal the command,
-/// then kill QEMU after the timeout.
+/// `kire stop` for a Linux container: ask init to signal the command, kill
+/// QEMU after the timeout, then wait for the supervisor to finish (it copies
+/// read-write volumes back after QEMU exited), however long that takes.
 pub fn stop(
     store: &Store,
     dir: &Path,
-    mut state: ContainerState,
+    state: ContainerState,
     timeout_secs: u64,
 ) -> Result<ContainerState> {
-    if state.status != "running" || !util::is_alive(state.pid) {
-        state.status = "stopped".into();
-        state.pid = 0;
-        container::save_state(dir, &state)?;
-        return Ok(state);
-    }
-    let _ = api_send(
-        store,
-        &state.id,
-        &json!({"t": "signal", "sig": libc::SIGTERM}),
-    );
-    let mut exited = crate::runtime::wait_for_pid_exit(state.pid, timeout_secs * 1000);
-    if !exited && writeback_marker(dir).exists() {
-        eprintln!("kire: waiting for the container to copy its volumes back");
-        exited = crate::runtime::wait_for_pid_exit(state.pid, 30 * 60 * 1000);
-    }
-    if !exited {
-        let _ = util::signal_pid(state.pid, libc::SIGKILL);
-        let _ = crate::runtime::wait_for_pid_exit(state.pid, 2000);
-    }
-    // Let the supervisor record the exit code.
-    if state.supervisor_pid > 0 && state.supervisor_pid != std::process::id() as i32 {
-        crate::runtime::wait_for_pid_exit(state.supervisor_pid, 5000);
-    }
+    let me = std::process::id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut signalled = 0;
+    let mut killed: Option<Instant> = None;
+    let mut waiting_since: Option<Instant> = None;
+    let mut told = false;
+    let mut told_writeback = false;
+    let _lock = loop {
+        let current = container::load_state(dir).unwrap_or_else(|_| state.clone());
+        let mut vm_alive = current.status == "running" && util::is_alive(current.pid);
+        if vm_alive {
+            let term = json!({"t": "signal", "sig": libc::SIGTERM});
+            if signalled != current.pid && api_send(store, &current.id, &term).is_ok() {
+                signalled = current.pid;
+            }
+            // While the guest writes volumes back, allow it up to 30 more minutes.
+            let writing_back = writeback_marker(dir).exists()
+                && Instant::now() < deadline + Duration::from_secs(30 * 60);
+            if writing_back && !told_writeback && Instant::now() >= deadline {
+                eprintln!("kire: waiting for the container to copy its volumes back");
+                told_writeback = true;
+            }
+            match killed {
+                None if Instant::now() >= deadline && !writing_back => {
+                    let _ = util::signal_pid(current.pid, libc::SIGKILL);
+                    killed = Some(Instant::now());
+                }
+                // A pid that outlives SIGKILL is not QEMU any more.
+                Some(at) if at.elapsed() > Duration::from_secs(2) => vm_alive = false,
+                _ => {}
+            }
+        }
+        if current.supervisor_pid == me {
+            break None;
+        }
+        if !dir.exists() {
+            break None; // --rm: the supervisor removed it
+        }
+        let lock = lock_container(dir)?;
+        if lock.is_some() && !vm_alive {
+            break lock;
+        }
+        let since = waiting_since.get_or_insert_with(Instant::now);
+        if !vm_alive && !told && since.elapsed() > Duration::from_secs(2) {
+            eprintln!(
+                "kire: waiting for container {} to write its volumes back",
+                current.name
+            );
+            told = true;
+        }
+        drop(lock);
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let mut current = match container::load_state(dir) {
         Ok(current) => current,
         Err(_) => state.clone(),
@@ -577,8 +769,10 @@ pub fn stop(
     current.pid = 0;
     current.pgid = 0;
     current.supervisor_pid = 0;
-    if !exited || current.exit_code.is_none() {
-        current.exit_code = Some(if exited { 143 } else { 137 });
+    if killed.is_some() {
+        current.exit_code = Some(137);
+    } else if current.exit_code.is_none() {
+        current.exit_code = Some(143);
     }
     current.finished_at.get_or_insert_with(util::now_rfc3339);
     if dir.exists() {
@@ -631,7 +825,10 @@ pub fn exec(
     });
     writeln!(stream, "{request}")?;
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
-    let _raw = if tty { RawMode::enable() } else { None };
+    // Raw only when keys go to the container: with -t alone, ^C must stay a
+    // signal for kire to forward.
+    let raw_input = tty && interactive;
+    let _raw = if raw_input { RawMode::enable() } else { None };
 
     if interactive {
         let writer = writer.clone();
@@ -655,7 +852,7 @@ pub fn exec(
     } else {
         send_line(&writer, &json!({"t": "exec_stdin_eof"}))?;
     }
-    let signals = if tty {
+    let signals = if raw_input {
         None
     } else {
         let writer = writer.clone();
@@ -666,11 +863,14 @@ pub fn exec(
         })?)
     };
 
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
     let mut code = None;
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+    let mut line = Vec::new();
+    while let Ok(Some(complete)) = read_line_capped(&mut reader, &mut line, MAX_LINE) {
+        if !complete {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         match msg.get("t").and_then(Value::as_str).unwrap_or("") {
@@ -873,9 +1073,12 @@ fn run_vm_tracked(
             });
         }
     }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("starting {}", qemu.display()))?;
+    let mut child = QemuChild(Some(
+        command
+            .spawn()
+            .with_context(|| format!("starting {}", qemu.display()))?,
+    ));
+    let qemu_pid = child.id();
 
     // QEMU connects to every channel while it starts up.
     let mut streams = Vec::new();
@@ -893,8 +1096,6 @@ fn run_vm_tracked(
                         bail!("QEMU failed to start ({status}){}", log_tail(&qemu_log, 15));
                     }
                     if Instant::now() > deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
                         bail!("QEMU did not connect the {name} channel");
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -912,14 +1113,21 @@ fn run_vm_tracked(
     let stdout_sock = streams.pop().unwrap();
     let ctl_sock = streams.pop().unwrap();
 
-    if let Err(err) = on_started(child.id()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err);
+    let ctl_writer = Arc::new(Mutex::new(ctl_sock.try_clone()?));
+    let execs: SharedExecs = Arc::default();
+
+    // Clients of `kire exec` and `kire stop`: listening before the state
+    // says "running", so they always find the socket. (QEMU holds bytes for
+    // a port until the guest opens it, so nothing sent early is lost.)
+    let api_path = launch.run_dir.join("api.sock");
+    if !matches!(relay, Relay::Quiet) {
+        let listener = UnixListener::bind(&api_path)?;
+        let ctl = ctl_writer.clone();
+        let execs = execs.clone();
+        std::thread::spawn(move || serve_api(listener, ctl, execs));
     }
 
-    let ctl_writer = Arc::new(Mutex::new(ctl_sock.try_clone()?));
-    let execs: Arc<Mutex<HashMap<String, UnixStream>>> = Arc::default();
+    on_started(qemu_pid)?;
 
     // Output relays.
     let sinks = Sinks::new(&relay)?;
@@ -939,6 +1147,19 @@ fn run_vm_tracked(
         let vm_log = vm_log.clone();
         std::thread::spawn(move || read_ctl(ctl_sock, &tracker, &execs, &vm_log))
     };
+
+    // Keep vm.log (kernel console and init's log lines) bounded.
+    let vm_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let vm_running = vm_running.clone();
+        let vm_log = vm_log.clone();
+        std::thread::spawn(move || {
+            while vm_running.load(Ordering::Relaxed) {
+                let _ = trim_log(&vm_log, VM_LOG_MAX, VM_LOG_KEEP);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
 
     // stdin and signals.
     let (interactive, tty, forward) = match &relay {
@@ -989,7 +1210,7 @@ fn run_vm_tracked(
     };
     let signals = if forward {
         let ctl = ctl_writer.clone();
-        let qemu_pid = child.id() as i32;
+        let qemu_pid = qemu_pid as i32;
         let mut interrupts = 0;
         Some(SignalForwarder::install(move |sig| {
             if sig == libc::SIGINT {
@@ -1015,21 +1236,23 @@ fn run_vm_tracked(
             let _ = send_line(&ctl, &msg);
         })?)
     } else {
-        None
+        // Unpack VMs: ^C stops the VM, so the caller can clean up its
+        // unfinished disk instead of dying with it.
+        let qemu_pid = qemu_pid as i32;
+        Some(SignalForwarder::install(move |sig| {
+            if sig != libc::SIGWINCH {
+                INTERRUPTED.store(true, Ordering::Relaxed);
+                let _ = util::signal_pid(qemu_pid, libc::SIGKILL);
+            }
+        })?)
     };
-
-    // Clients of `kire exec` and `kire stop`.
-    let api_path = launch.run_dir.join("api.sock");
-    if !matches!(relay, Relay::Quiet) {
-        let listener = UnixListener::bind(&api_path)?;
-        let ctl = ctl_writer.clone();
-        let execs = execs.clone();
-        std::thread::spawn(move || serve_api(listener, ctl, execs));
-    }
 
     let status = child.wait()?;
     util::debug(format!("vm: QEMU exited ({status})"));
+    vm_running.store(false, Ordering::Relaxed);
     let _ = ctl_thread.join();
+    // Clients still waiting for their exec get an end, not a hang.
+    execs.lock().unwrap().close();
     let _ = out_thread.join();
     let _ = err_thread.join();
     drop(signals);
@@ -1043,6 +1266,65 @@ fn run_vm_tracked(
         None if tracker.lock().unwrap().done => Outcome::Done,
         None => Outcome::NoResult(log_tail(&vm_log, 20)),
     })
+}
+
+/// Set when ^C stopped an unpack VM.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// QEMU, killed if we return early (an error after it started).
+struct QemuChild(Option<std::process::Child>);
+
+impl QemuChild {
+    fn id(&self) -> u32 {
+        self.0.as_ref().map(|c| c.id()).unwrap_or(0)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.0.as_mut().map(|c| c.try_wait()).transpose()?.flatten();
+        if status.is_some() {
+            self.0 = None;
+        }
+        Ok(status)
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.0.as_mut().expect("QEMU already reaped").wait()?;
+        self.0 = None;
+        Ok(status)
+    }
+}
+
+impl Drop for QemuChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// vm.log is cut back to its last VM_LOG_KEEP bytes when it grows past
+/// VM_LOG_MAX.
+const VM_LOG_MAX: u64 = 8 << 20;
+const VM_LOG_KEEP: u64 = 1 << 20;
+
+fn trim_log(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
+    let len = fs::metadata(path)?.len();
+    if len <= max {
+        return Ok(false);
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(len.saturating_sub(keep)))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    let start = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+    file.set_len(0)?;
+    // QEMU appends too: write through an append handle so neither side
+    // overwrites the other.
+    let mut append = OpenOptions::new().append(true).open(path)?;
+    writeln!(append, "[kire: earlier lines of this log were dropped]")?;
+    append.write_all(&tail[start..])?;
+    Ok(true)
 }
 
 fn log_tail(path: &Path, lines: usize) -> String {
@@ -1065,15 +1347,113 @@ fn send_line(stream: &Arc<Mutex<UnixStream>>, msg: &Value) -> std::io::Result<()
     stream.lock().unwrap().write_all(line.as_bytes())
 }
 
-fn read_ctl(
-    sock: UnixStream,
-    tracker: &Mutex<Tracker>,
-    execs: &Mutex<HashMap<String, UnixStream>>,
-    vm_log: &Path,
-) {
-    let reader = BufReader::new(sock);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+/// Longest line read from the guest's ctl port, an api client or the
+/// supervisor; longer ones are skipped.
+const MAX_LINE: usize = 1 << 20;
+
+/// Read one line into `buf` (without the newline). Ok(None) at the end;
+/// Ok(Some(false)) for a line longer than `max`, which is skipped whole.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok((too_long || !buf.is_empty()).then_some(!too_long));
+        }
+        let (chunk, used, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (&available[..i], i + 1, true),
+            None => (available, available.len(), false),
+        };
+        if !too_long {
+            if buf.len() + chunk.len() > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(used);
+        if done {
+            return Ok(Some(!too_long));
+        }
+    }
+}
+
+/// Messages queued for one exec client before it counts as stuck (a paused
+/// `kire exec c cat big | less`): about 90 MB of output. A stuck client is
+/// disconnected rather than stalling the ctl channel for everyone.
+const EXEC_QUEUE: usize = 4096;
+
+struct ExecClient {
+    queue: std::sync::mpsc::SyncSender<String>,
+    stream: UnixStream,
+}
+
+/// The `kire exec` clients of a VM, by exec id.
+#[derive(Default)]
+struct Execs {
+    /// QEMU exited: no new clients.
+    closed: bool,
+    clients: HashMap<String, ExecClient>,
+}
+
+type SharedExecs = Arc<Mutex<Execs>>;
+
+impl Execs {
+    /// Register a client, with a thread that writes its messages. False once
+    /// the VM is gone.
+    fn add(&mut self, id: &str, stream: &UnixStream) -> bool {
+        if self.closed {
+            return false;
+        }
+        let (Ok(mut out), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else {
+            return false;
+        };
+        let (queue, lines) = std::sync::mpsc::sync_channel::<String>(EXEC_QUEUE);
+        std::thread::spawn(move || {
+            for line in lines {
+                if out.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        self.clients.insert(
+            id.to_string(),
+            ExecClient {
+                queue,
+                stream: handle,
+            },
+        );
+        true
+    }
+
+    /// The VM is gone: hang up on every client.
+    fn close(&mut self) {
+        self.closed = true;
+        for (_, client) in self.clients.drain() {
+            let _ = client.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn read_ctl(sock: UnixStream, tracker: &Mutex<Tracker>, execs: &Mutex<Execs>, vm_log: &Path) {
+    let mut reader = BufReader::new(sock);
+    let mut buf = Vec::new();
+    while let Ok(Some(complete)) = read_line_capped(&mut reader, &mut buf, MAX_LINE) {
+        if !complete {
+            util::debug("vm: ctl line too long, skipped");
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1084,16 +1464,25 @@ fn read_ctl(
         };
         let kind = msg.get("t").and_then(Value::as_str).unwrap_or("");
         if let Some(id) = msg.get("id").and_then(Value::as_str) {
-            let mut map = execs.lock().unwrap();
-            if let Some(client) = map.get_mut(id) {
+            let mut execs = execs.lock().unwrap();
+            let mut stuck = false;
+            if let Some(client) = execs.clients.get(id) {
                 let mut forwarded = msg.clone();
                 if let Some(obj) = forwarded.as_object_mut() {
                     obj.remove("id");
                 }
-                let _ = writeln!(client, "{forwarded}");
+                // Never block here: the client's own thread does the writing.
+                if let Err(std::sync::mpsc::TrySendError::Full(_)) =
+                    client.queue.try_send(format!("{forwarded}\n"))
+                {
+                    stuck = true;
+                    // Its api thread sees the hang-up and sends the process SIGHUP.
+                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
+                    eprintln!("kire: exec {id} does not read its output; disconnected it");
+                }
             }
-            if kind == "exec_exit" || kind == "error" {
-                map.remove(id);
+            if (kind == "exec_exit" || kind == "error") && !stuck {
+                execs.clients.remove(id);
             }
             continue;
         }
@@ -1142,24 +1531,24 @@ fn read_ctl(
 
 /// One line-JSON client per connection: `{"t":"exec",...}` then
 /// exec_stdin/exec_stdin_eof/exec_signal, or a single `{"t":"signal"}`.
-fn serve_api(
-    listener: UnixListener,
-    ctl: Arc<Mutex<UnixStream>>,
-    execs: Arc<Mutex<HashMap<String, UnixStream>>>,
-) {
+fn serve_api(listener: UnixListener, ctl: Arc<Mutex<UnixStream>>, execs: SharedExecs) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     for client in listener.incoming() {
         let Ok(client) = client else { continue };
         let ctl = ctl.clone();
         let execs = execs.clone();
         std::thread::spawn(move || {
-            let Ok(writer) = client.try_clone() else {
+            let Ok(mut writer) = client.try_clone() else {
                 return;
             };
             let mut id: Option<String> = None;
-            for line in BufReader::new(client).lines() {
-                let Ok(line) = line else { break };
-                let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+            let mut reader = BufReader::new(client);
+            let mut buf = Vec::new();
+            while let Ok(Some(complete)) = read_line_capped(&mut reader, &mut buf, MAX_LINE) {
+                if !complete {
+                    continue;
+                }
+                let Ok(mut msg) = serde_json::from_slice::<Value>(&buf) else {
                     continue;
                 };
                 let kind = msg
@@ -1173,11 +1562,16 @@ fn serve_api(
                     }
                     "exec" if id.is_none() => {
                         let new_id = format!("e{}", NEXT.fetch_add(1, Ordering::Relaxed));
-                        let Ok(w) = writer.try_clone() else { return };
-                        execs.lock().unwrap().insert(new_id.clone(), w);
+                        let added = execs.lock().unwrap().add(&new_id, &writer);
                         msg["id"] = json!(new_id);
+                        if !added || send_line(&ctl, &msg).is_err() {
+                            execs.lock().unwrap().clients.remove(&new_id);
+                            let reply =
+                                json!({"t": "error", "msg": "the container is not running"});
+                            let _ = writeln!(writer, "{reply}");
+                            return;
+                        }
                         id = Some(new_id);
-                        let _ = send_line(&ctl, &msg);
                     }
                     "exec_stdin" | "exec_stdin_eof" | "exec_signal" => {
                         if let Some(id) = &id {
@@ -1188,9 +1582,12 @@ fn serve_api(
                     _ => {}
                 }
             }
-            // Client went away: hang up its process if it is still running.
+            // Client went away (or was hung up on): stop its process if it
+            // is still running.
             if let Some(id) = id {
-                if execs.lock().unwrap().remove(&id).is_some() {
+                let mut execs = execs.lock().unwrap();
+                if !execs.closed && execs.clients.remove(&id).is_some() {
+                    drop(execs);
                     let _ = send_line(
                         &ctl,
                         &json!({"t": "exec_signal", "id": id, "sig": libc::SIGHUP}),
@@ -1409,8 +1806,8 @@ mod tests {
         let (guest, host) = UnixStream::pair().unwrap();
         let (client_host, mut client) = UnixStream::pair().unwrap();
         let tracker = Mutex::new(Tracker::default());
-        let execs = Mutex::new(HashMap::new());
-        execs.lock().unwrap().insert("e1".to_string(), client_host);
+        let execs = Mutex::new(Execs::default());
+        assert!(execs.lock().unwrap().add("e1", &client_host));
         let log = std::env::temp_dir().join(format!("kire-vmlog-{}", util::random_hex(4)));
         File::create(&log).unwrap();
         {
@@ -1427,7 +1824,7 @@ mod tests {
         }
         read_ctl(host, &tracker, &execs, &log);
         assert_eq!(tracker.lock().unwrap().outcome, Some(Outcome::Exit(7)));
-        assert!(execs.lock().unwrap().is_empty());
+        assert!(execs.lock().unwrap().clients.is_empty());
         assert_eq!(fs::read_to_string(&log).unwrap(), "init: hello\n");
         let mut got = String::new();
         client
@@ -1452,7 +1849,7 @@ mod tests {
         read_ctl(
             host,
             &tracker,
-            &Mutex::new(HashMap::new()),
+            &Mutex::new(Execs::default()),
             Path::new("/nonexistent"),
         );
         assert_eq!(
@@ -1462,5 +1859,138 @@ mod tests {
                 msg: "nope: not found".into()
             })
         );
+    }
+
+    #[test]
+    fn long_lines_are_skipped_not_buffered() {
+        let mut data = b"short\n".to_vec();
+        data.extend(std::iter::repeat(b'x').take(100));
+        data.extend_from_slice(b"\nnext\ntail");
+        let mut reader = BufReader::with_capacity(16, &data[..]);
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        while let Some(ok) = read_line_capped(&mut reader, &mut buf, 50).unwrap() {
+            got.push((ok, String::from_utf8(buf.clone()).unwrap()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (true, "short".to_string()),
+                (false, String::new()),
+                (true, "next".to_string()),
+                (true, "tail".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stuck_exec_client_does_not_stall_ctl() {
+        let (guest, host) = UnixStream::pair().unwrap();
+        // A client that never reads.
+        let (stuck_host, _stuck_client) = UnixStream::pair().unwrap();
+        let (ok_host, mut ok_client) = UnixStream::pair().unwrap();
+        let execs = Mutex::new(Execs::default());
+        assert!(execs.lock().unwrap().add("e1", &stuck_host));
+        assert!(execs.lock().unwrap().add("e2", &ok_host));
+        let tracker = Mutex::new(Tracker::default());
+        let writer = std::thread::spawn(move || {
+            let mut guest = guest;
+            let chunk = "A".repeat(20000);
+            for _ in 0..(EXEC_QUEUE + 200) {
+                let line = format!(r#"{{"t":"exec_out","id":"e1","fd":1,"data":"{chunk}"}}"#);
+                writeln!(guest, "{line}").unwrap();
+            }
+            writeln!(guest, r#"{{"t":"exec_exit","id":"e2","code":0}}"#).unwrap();
+            writeln!(guest, r#"{{"t":"exit","code":0}}"#).unwrap();
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let log = std::env::temp_dir().join(format!("kire-vmlog-{}", util::random_hex(4)));
+        std::thread::spawn(move || {
+            read_ctl(host, &tracker, &execs, &log);
+            let _ = done_tx.send(tracker.lock().unwrap().outcome.clone());
+        });
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("ctl reader stalled on a client that does not read");
+        assert_eq!(outcome, Some(Outcome::Exit(0)));
+        writer.join().unwrap();
+        let mut line = String::new();
+        ok_client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        BufReader::new(&mut ok_client).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"code":0,"t":"exec_exit"}"#);
+    }
+
+    #[test]
+    fn closed_execs_hang_up_and_refuse_clients() {
+        let (host_side, mut client) = UnixStream::pair().unwrap();
+        let mut execs = Execs::default();
+        assert!(execs.add("e1", &host_side));
+        execs.close();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut rest = Vec::new();
+        assert_eq!(client.read_to_end(&mut rest).unwrap(), 0);
+        let (other, _keep) = UnixStream::pair().unwrap();
+        assert!(!execs.add("e2", &other));
+    }
+
+    #[test]
+    fn vm_log_is_trimmed_to_its_tail() {
+        let log = std::env::temp_dir().join(format!("kire-vmlog-{}", util::random_hex(4)));
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        fs::write(&log, &text).unwrap();
+        assert!(!trim_log(&log, 1 << 20, 100).unwrap());
+        assert!(trim_log(&log, 1000, 100).unwrap());
+        let after = fs::read_to_string(&log).unwrap();
+        assert!(after.starts_with("[kire: earlier lines"));
+        assert!(after.ends_with("line 1999\n"));
+        assert!(after.len() < 200, "{after}");
+        assert!(after.lines().skip(1).all(|l| l.starts_with("line ")));
+        let _ = fs::remove_file(log);
+    }
+
+    #[test]
+    fn disk_uuid_from_digest() {
+        assert_eq!(
+            disk_uuid("sha256:c64c687cbea9300178b30c95835354e34c4e4febc4badfe27102879de0483b5e")
+                .as_deref(),
+            Some("c64c687c-bea9-8001-b8b3-0c95835354e3")
+        );
+        assert_eq!(disk_uuid("sha256:abc"), None);
+    }
+
+    #[test]
+    fn run_lock_is_exclusive_and_handed_over() {
+        let dir = std::env::temp_dir().join(format!("kire-runlock-{}", util::random_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = claim_container(&dir, "c").unwrap();
+        let err = claim_container(&dir, "c").err().unwrap();
+        assert!(format!("{err}").contains("still writing its volumes back"));
+        // Handover: the descriptor is adopted (same file), the lock stays.
+        begin_lock_handover(&lock);
+        let fd: i32 = std::env::var(RUN_LOCK_FD_ENV).unwrap().parse().unwrap();
+        let dup = unsafe { libc::dup(fd) };
+        std::env::set_var(RUN_LOCK_FD_ENV, dup.to_string());
+        let adopted = inherited_lock(&dir).expect("adopt the lock");
+        end_lock_handover();
+        drop(lock);
+        assert!(
+            lock_container(&dir).unwrap().is_none(),
+            "the adopted copy holds it"
+        );
+        drop(adopted);
+        assert!(lock_container(&dir).unwrap().is_some());
+        // A descriptor of some other file is not taken.
+        let other = File::open("/dev/null").unwrap();
+        use std::os::fd::AsRawFd;
+        std::env::set_var(RUN_LOCK_FD_ENV, other.as_raw_fd().to_string());
+        assert!(inherited_lock(&dir).is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 }

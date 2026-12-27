@@ -20,6 +20,7 @@ use crate::rootfs;
 use crate::store::{ImageRecord, Store};
 use crate::util;
 use crate::vm;
+use crate::vmrun;
 
 struct Cleanup(PathBuf);
 
@@ -317,19 +318,6 @@ pub fn tag(store: &Store, source: &str, target: &str) -> Result<()> {
 pub fn rmi(store: &Store, targets: &[String], force: bool) -> Result<()> {
     for target in targets {
         let record = store.resolve_image(target)?;
-        if vm::is_linux_image(&record.config) {
-            // Linux containers' disks are backed by the image's disk.
-            if let Some((_, state)) = container::list_states(store)?
-                .into_iter()
-                .find(|(_, state)| state.is_vm() && state.image_digest == record.digest)
-            {
-                bail!(
-                    "image {} is used by container {}; remove the container first",
-                    record.short_digest(),
-                    state.name
-                );
-            }
-        }
         let tags = store.tags_for(&record.digest)?;
         let matching_tag = tags.iter().find(|tag| tag.as_str() == target);
         if !force && tags.len() > 1 {
@@ -339,6 +327,12 @@ pub fn rmi(store: &Store, targets: &[String], force: bool) -> Result<()> {
                 continue;
             }
         }
+        // Linux containers' and builds' disks are backed by the image's disk.
+        let _users = if vm::is_linux_image(&record.config) {
+            Some(lock_unused_image_disk(store, &record)?)
+        } else {
+            None
+        };
         for tag in &tags {
             store.remove_tag(tag)?;
         }
@@ -822,21 +816,75 @@ pub fn vm_fetch(store: &Store) -> Result<()> {
     Ok(())
 }
 
-pub fn vm_prune(store: &Store) -> Result<()> {
-    let in_use: std::collections::BTreeSet<String> = container::list_states(store)?
+/// Lock a Linux image's disk against new users (a container being created,
+/// a build) and check that no container uses it. Hold the lock while
+/// deleting the disk.
+fn lock_unused_image_disk(store: &Store, image: &ImageRecord) -> Result<vm::FileLock> {
+    let disk = vm::image_disk_path(store, &image.digest)?;
+    let users = vmrun::image_disk_users_lock(&disk);
+    let lock = vm::FileLock::try_exclusive(&users)?.with_context(|| {
+        format!(
+            "image {} is in use by another kire (a build or a container being created)",
+            image.short_digest()
+        )
+    })?;
+    // Checked under the lock: a container being created holds it until its
+    // state is saved.
+    if let Some((_, state)) = container::list_states(store)?
         .into_iter()
-        .filter(|(_, state)| state.is_vm())
-        .map(|(_, state)| state.image_digest)
-        .collect();
+        .find(|(_, state)| state.is_vm() && state.image_digest == image.digest)
+    {
+        bail!(
+            "image {} is used by container {}; remove the container first",
+            image.short_digest(),
+            state.name
+        );
+    }
+    Ok(lock)
+}
+
+pub fn vm_prune(store: &Store) -> Result<()> {
     let mut freed = 0u64;
+    let size = |path: &Path| fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     for image in store.list_images()? {
-        let disk = vm::image_disk_path(store, &image.digest)?;
-        if !disk.is_file() || in_use.contains(&image.digest) {
+        if !vm::is_linux_image(&image.config) {
             continue;
         }
-        freed += fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
+        let disk = vm::image_disk_path(store, &image.digest)?;
+        // Unfinished disks of interrupted unpacks, unless one is running.
+        let leftovers = vmrun::image_disk_leftovers(&disk);
+        if !leftovers.is_empty() {
+            if let Some(_making) = vmrun::try_lock_image_disk_making(&disk)? {
+                for leftover in leftovers {
+                    freed += size(&leftover);
+                    let _ = fs::remove_file(&leftover);
+                }
+            }
+        }
+        if !disk.is_file() {
+            continue;
+        }
+        let Ok(_lock) = lock_unused_image_disk(store, &image) else {
+            continue;
+        };
+        freed += size(&disk);
         fs::remove_file(&disk).with_context(|| format!("removing {}", disk.display()))?;
         println!("deleted disk of {}", image.short_digest());
+    }
+    // Work directories of unpack and build VMs whose kire was killed.
+    if let Ok(entries) = fs::read_dir(store.tmp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if !vmrun::TEMP_DIR_PREFIXES.iter().any(|p| name.starts_with(p))
+                || !path.join(vmrun::TEMP_DIR_LOCK).is_file()
+            {
+                continue;
+            }
+            if let Ok(Some(_lock)) = vm::FileLock::try_exclusive(&path.join(vmrun::TEMP_DIR_LOCK)) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
     }
     println!("freed {}", util::human_size(freed));
     Ok(())

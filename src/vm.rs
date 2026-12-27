@@ -13,10 +13,15 @@ use crate::oci::ImageConfig;
 use crate::store::Store;
 use crate::util;
 
-/// Release number of the VM kit this kire uses (`vmkit-<N>` on idumych/kire).
+/// Release number of the VM kit this kire uses (release `vmkit-<N>` under
+/// [`VMKIT_URL_BASE`]).
 pub const VMKIT_VERSION: u32 = 1;
-const VMKIT_SHA256_X86_64: &str = "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
-const VMKIT_SHA256_AARCH64: &str = "26671e99ee1669aaede8c8b81216728a93cd0060ab445ace536be250655db7a2";
+const VMKIT_SHA256_X86_64: &str =
+    "880f02dfc2a151d8660a39267c6a8f41daf1cfeaa98b2405d49c93298abbd48b";
+const VMKIT_SHA256_AARCH64: &str =
+    "26671e99ee1669aaede8c8b81216728a93cd0060ab445ace536be250655db7a2";
+/// Where the `vmkit-<N>` releases live. `KIRE_VMKIT_URL` overrides it (a
+/// mirror); the checksums above are checked either way.
 const VMKIT_URL_BASE: &str = "https://github.com/idumych/kire/releases/download";
 
 pub const RUNTIME_LINUX_VM: &str = "linux-vm";
@@ -261,8 +266,13 @@ pub fn ensure_kit(store: &Store, arch: Arch) -> Result<Kit> {
 }
 
 pub fn kit_url(arch: Arch) -> String {
+    let base = std::env::var("KIRE_VMKIT_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| VMKIT_URL_BASE.to_string());
     format!(
-        "{VMKIT_URL_BASE}/vmkit-{n}/kire-vmkit-{n}-{a}.tar.gz",
+        "{}/vmkit-{n}/kire-vmkit-{n}-{a}.tar.gz",
+        base.trim_end_matches('/'),
         n = VMKIT_VERSION,
         a = arch.qemu_name()
     )
@@ -279,6 +289,15 @@ pub fn fetch_kit(store: &Store, arch: Arch) -> Result<Kit> {
         );
     }
     store.ensure()?;
+    let dest = kit_dir(store, arch);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // One download at a time; another kire may have installed it meanwhile.
+    let _lock = FileLock::exclusive(&dest.with_extension("lock"))?;
+    if let Some(kit) = kit_in(&dest, VMKIT_VERSION.to_string()) {
+        return Ok(kit);
+    }
     let url = kit_url(arch);
     eprintln!("kire: fetching VM kit {url}");
     let tmp = store
@@ -305,10 +324,8 @@ pub fn fetch_kit(store: &Store, arch: Arch) -> Result<Kit> {
             );
         }
         kit_in(&unpacked, String::new()).context("VM kit has no kernel and initramfs.gz")?;
-        let dest = kit_dir(store, arch);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        // Only an incomplete kit is left here (a complete one was returned
+        // above, under the lock).
         let _ = fs::remove_dir_all(&dest);
         fs::rename(&unpacked, &dest).context("installing the VM kit")?;
         Ok(dest)
@@ -316,6 +333,66 @@ pub fn fetch_kit(store: &Store, arch: Arch) -> Result<Kit> {
     let _ = fs::remove_dir_all(&tmp);
     let dest = result?;
     kit_in(&dest, VMKIT_VERSION.to_string()).context("VM kit vanished after install")
+}
+
+// ---------------------------------------------------------------- locks
+
+/// An advisory `flock` on a file, held until dropped. The lock belongs to the
+/// open file, so it also goes away when the holder dies. Haiku has `flock`
+/// too (libroot `flock()` -> kernel `_user_flock`, bound to the descriptor).
+pub struct FileLock(fs::File);
+
+impl FileLock {
+    fn open(path: &Path) -> Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening lock file {}", path.display()))
+    }
+
+    fn take(path: &Path, op: libc::c_int) -> Result<Option<FileLock>> {
+        use std::os::fd::AsRawFd;
+        let file = Self::open(path)?;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+                return Ok(Some(FileLock(file)));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => return Ok(None),
+                _ => return Err(err).with_context(|| format!("locking {}", path.display())),
+            }
+        }
+    }
+
+    /// Wait for an exclusive lock.
+    pub fn exclusive(path: &Path) -> Result<FileLock> {
+        Ok(Self::take(path, libc::LOCK_EX)?.expect("blocking flock"))
+    }
+
+    /// Wait for a shared lock.
+    pub fn shared(path: &Path) -> Result<FileLock> {
+        Ok(Self::take(path, libc::LOCK_SH)?.expect("blocking flock"))
+    }
+
+    /// An exclusive lock, or None if someone else holds the file locked.
+    pub fn try_exclusive(path: &Path) -> Result<Option<FileLock>> {
+        Self::take(path, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    pub fn file(&self) -> &fs::File {
+        &self.0
+    }
+
+    /// Wrap a descriptor that already holds the lock (inherited from the
+    /// process that took it).
+    pub fn from_file(file: fs::File) -> FileLock {
+        FileLock(file)
+    }
 }
 
 // ---------------------------------------------------------------- disks
@@ -453,6 +530,11 @@ pub fn parse_publish(value: &str) -> Result<PortMap> {
         [ip, host, container] => (*ip, *host, *container),
         _ => bail!("-p must be [IP:]HOST:CONTAINER[/tcp|udp]: {value}"),
     };
+    // The IP ends up inside QEMU's -netdev option string: anything but an
+    // address (a comma) would add options.
+    if !host_ip.is_empty() && host_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        bail!("invalid host IP {host_ip:?} in -p {value}: use an IPv4 address");
+    }
     let port = |text: &str| -> Result<u16> {
         match text.parse::<u16>() {
             Ok(port) if port > 0 => Ok(port),
@@ -795,6 +877,37 @@ mod tests {
         assert!(parse_publish("80").is_err());
         assert!(parse_publish("0:80").is_err());
         assert!(parse_publish("1:2/sctp").is_err());
+        assert!(parse_publish("127.0.0.1,tftp=/:8080:80").is_err());
+        assert!(parse_publish("localhost:8080:80").is_err());
+        assert!(parse_publish("0.0.0.0:8080:80").is_ok());
+    }
+
+    #[test]
+    fn kit_url_override() {
+        let default = kit_url(Arch::X86_64);
+        assert!(default.starts_with(VMKIT_URL_BASE), "{default}");
+        assert!(default.ends_with("/vmkit-1/kire-vmkit-1-x86_64.tar.gz"));
+        std::env::set_var("KIRE_VMKIT_URL", "https://example.org/kits/");
+        let mirrored = kit_url(Arch::Aarch64);
+        std::env::remove_var("KIRE_VMKIT_URL");
+        assert_eq!(
+            mirrored,
+            "https://example.org/kits/vmkit-1/kire-vmkit-1-aarch64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn file_lock_excludes_and_frees_on_drop() {
+        let path = std::env::temp_dir().join(format!("kire-lock-{}", util::random_hex(4)));
+        let held = FileLock::try_exclusive(&path).unwrap().expect("free lock");
+        assert!(FileLock::try_exclusive(&path).unwrap().is_none());
+        drop(held);
+        let shared = FileLock::shared(&path).unwrap();
+        assert!(FileLock::try_exclusive(&path).unwrap().is_none());
+        let other = FileLock::shared(&path).unwrap();
+        drop((shared, other));
+        assert!(FileLock::try_exclusive(&path).unwrap().is_some());
+        let _ = fs::remove_file(path);
     }
 
     #[test]
