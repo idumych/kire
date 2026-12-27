@@ -769,16 +769,9 @@ fn setup_etc(root: &Path, cfg: &Value, hostname: &str, stubs: &mut HashSet<Vec<u
     Ok(())
 }
 
-struct Volume {
-    /// Where a rw volume is written back (`out` in the config; else `dev`).
-    out: String,
-    target: String,
-    path: PathBuf,
-    readonly: bool,
-}
-
-fn setup_volumes(root: &Path, cfg: &Value, stubs: &mut HashSet<Vec<u8>>) -> R<Vec<Volume>> {
-    let mut out = Vec::new();
+/// Volumes are read-only copies of host folders: a tar on `dev`, unpacked
+/// into a tmpfs at `target` and mounted read-only. Nothing is written back.
+fn setup_volumes(root: &Path, cfg: &Value, stubs: &mut HashSet<Vec<u8>>) -> R<()> {
     for v in cfg.get("volumes").and_then(Value::as_arr).unwrap_or(&[]) {
         let target = v.str_of("target").to_string();
         let rel = layer::clean(target.as_bytes())
@@ -791,22 +784,9 @@ fn setup_volumes(root: &Path, cfg: &Value, stubs: &mut HashSet<Vec<u8>>) -> R<Ve
             .map_err(|e| Fail::other(format!("volume {}: {}: {}", target, dev, e)))?;
         layer::apply(&path, BufReader::with_capacity(1 << 20, f), false)
             .map_err(|e| Fail::other(format!("volume {}: {}", target, e)))?;
-        let readonly = v.bool_of("readonly");
-        if readonly {
-            sys::mount("", &path, "", libc::MS_REMOUNT | libc::MS_RDONLY, "")?;
-        }
-        let out_dev = match v.str_of("out") {
-            "" => dev.clone(),
-            name => format!("/dev/{}", name),
-        };
-        out.push(Volume {
-            out: out_dev,
-            target,
-            path,
-            readonly,
-        });
+        sys::mount("", &path, "", libc::MS_REMOUNT | libc::MS_RDONLY, "")?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Write a tar of `dir` to `dev` after a `header_len`-byte header that
@@ -861,41 +841,6 @@ fn tar_to_dev(
     Ok(n)
 }
 
-fn write_back_volumes(vols: &[Volume]) {
-    if vols.iter().any(|v| !v.readonly) {
-        // Tells `kire stop` to wait for us rather than kill the VM.
-        vm::send(&obj(&[("t", "writeback".into())]));
-    }
-    for v in vols.iter().filter(|v| !v.readonly) {
-        let opt = PackOptions {
-            overlay: false,
-            skip_if_empty: HashSet::new(),
-            lower: None,
-        };
-        let r = tar_to_dev(&v.path, &v.out, &opt, 16, u64::MAX, |n| {
-            let mut h = b"KIREVOL1".to_vec();
-            h.extend_from_slice(&n.to_le_bytes());
-            h
-        });
-        match r {
-            Ok(n) => eprintln!("kire-init: volume {}: {} bytes written back", v.target, n),
-            Err(e) => {
-                // Make sure the host sees no KIREVOL1 magic.
-                if let Ok(mut f) = OpenOptions::new().write(true).open(&v.out) {
-                    let _ = f.write_all(&[0u8; 16]);
-                    let _ = f.sync_all();
-                }
-                let what = if e.kind() == io::ErrorKind::StorageFull {
-                    "too large to copy back"
-                } else {
-                    "could not be copied back"
-                };
-                vm::log(&format!("volume {} {} ({})", v.target, what, e));
-            }
-        }
-    }
-}
-
 pub fn container(cfg: &Value, build: bool, ports: vm::Ports) -> R<()> {
     let vm::Ports {
         ctl,
@@ -931,7 +876,7 @@ pub fn container(cfg: &Value, build: bool, ports: vm::Ports) -> R<()> {
     let user_net = cfg.str_of("network") != "none";
     net::setup(user_net).map_err(|e| Fail::other(e.to_string()))?;
     setup_etc(root, cfg, &hostname, &mut stubs)?;
-    let vols = setup_volumes(root, cfg, &mut stubs)?;
+    setup_volumes(root, cfg, &mut stubs)?;
 
     let spec = Spec::from(cfg);
 
@@ -989,7 +934,6 @@ pub fn container(cfg: &Value, build: bool, ports: vm::Ports) -> R<()> {
             break;
         }
     }
-    write_back_volumes(&vols);
 
     if build && code == 0 {
         let layer_dev = format!("/dev/{}", non_empty(cfg.str_of("layer_dev"), "vdc"));

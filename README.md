@@ -65,19 +65,12 @@ machine, started with QEMU.
   lifecycle: `run`, `-it`, `-d`, `logs`, `ps`, `exec`, `stop`, `start`, `rm`.
   New options for Linux images: `-p HOST:CONTAINER`, `--network user|none`,
   `--memory`, `--cpus`.
-- **Volumes** (`src/vmvol.rs`): `-v HOST:CONTAINER[:ro]` copies the folder
-  into the VM at start and, for read-write volumes, copies the changes back
-  when the container exits. They aren't live shared folders: Renku's QEMU has
-  no 9p/virtiofs host side. Copy-back applies only what the container
-  changed, created or deleted, and only after the container exited cleanly
-  (a killed VM changes nothing). Files you edit, create or delete in the
-  folder during the run keep your version (kire warns about each one where
-  the container changed it too). Changed files are rewritten in place when
-  that can't fail half way, so their BFS attributes survive; otherwise (and
-  for new files) the new version replaces the old one in a single rename.
-  Folders the container removed are deleted only if empty. kire's store is
-  never copied into a volume. If a copy-back fails, the container is kept
-  even with `--rm`: `kire start` retries it, `kire rm` drops the changes.
+- **Volumes** (`src/vmvol.rs`): Linux containers get read-only volumes
+  only: `-v HOST:CONTAINER:ro` copies the folder into the VM at start and
+  mounts it read-only. A `-v` without `:ro` is refused; changes made in the
+  container stay on its own disk. They aren't live shared folders: Renku's
+  QEMU has no 9p/virtiofs host side, and kire never writes to the host
+  folder. kire's store is never copied into a volume.
 - **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
   `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
   overlay; the changes come back as an OCI layer. The result is a normal
@@ -408,9 +401,9 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
   neither Haiku nor Linux are refused unless `--allow-foreign` is passed
   (and then the exec fails).
 * **Linux images: no `export`.** Their files live on a VM disk, not on BFS;
-  `kire export` refuses them (use `kire save`). `-v` volumes are copied in at
-  start and back at exit, not shared live; a running Linux container does
-  not see host-side changes to a volume.
+  `kire export` refuses them (use `kire save`). `-v` volumes must be
+  read-only (`:ro`) and are copied in at start, not shared live; a running
+  Linux container does not see host-side changes to a volume.
 * No namespaces, cgroups, PID isolation, network isolation, or capability
   model. On hosts with team-jail support a container only sees and signals
   teams in its own jail; otherwise it shares the host process table. The
