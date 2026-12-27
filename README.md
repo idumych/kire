@@ -385,11 +385,12 @@ into a Renku VM over SSH (`VM=<ssh alias>`), builds it with
 kernel + initramfs as `KIRE_VMKIT`, `ACCEL=tcg` forces software emulation.
 The `-it` checks need a terminal, so the runner calls them over `ssh -tt`.
 
-Measured in a Renku x86_64 VM that itself runs under KVM (nested NVMM), which
-is much slower than Renku on real hardware: the guest kernel reaches its init
-in about 10 s under NVMM (about 2 s under TCG: port I/O exits are expensive
-when nested), and `kire run --rm alpine echo hi` takes about 9 s including
-the first unpack of the image.
+Measured in a Renku x86_64 VM (hrev60072+4685) that itself runs under KVM,
+so NVMM is nested and slower than on real hardware: the guest kernel reaches
+its init in about 2.4 s, `kire run --rm alpine:3.20 echo hi` takes about 4 s
+(2.4 s under TCG, where booting is cheaper when nested), and a shell loop of
+300,000 iterations takes 5 s under NVMM against 7.6 s under TCG. All 75
+checks pass there, under NVMM and under TCG.
 
 ## Legal
 
