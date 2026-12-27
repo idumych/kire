@@ -520,9 +520,7 @@ pub fn start_foreground(
         tty: settings.tty,
     };
     run_container(store, dir, &mut state, relay)?;
-    if state.auto_remove {
-        let _ = fs::remove_dir_all(dir);
-    }
+    auto_remove(dir, &state);
     Ok(state)
 }
 
@@ -539,10 +537,25 @@ pub fn supervise(store: &Store, dir: &Path, mut state: ContainerState) -> Result
         Relay::Log(dir.join("logs/stdio.log")),
     )?;
     let code = state.exit_code.unwrap_or(0);
-    if state.auto_remove {
-        let _ = fs::remove_dir_all(dir);
-    }
+    auto_remove(dir, &state);
     Ok(code)
+}
+
+/// `--rm`, unless the container dir holds the only copy of volume changes
+/// that could not be copied back.
+fn auto_remove(dir: &Path, state: &ContainerState) {
+    if !state.auto_remove {
+        return;
+    }
+    if crate::vmvol::copyback_pending(&dir.join("vol")) {
+        eprintln!(
+            "kire: kept container {name}: some of its volume changes were not copied back; \
+             `kire start {name}` tries again, `kire rm {name}` drops them",
+            name = state.name
+        );
+        return;
+    }
+    let _ = fs::remove_dir_all(dir);
 }
 
 fn run_container(
@@ -673,19 +686,16 @@ fn volume_drives(
 ) -> Result<(Vec<Drive>, Vec<Value>)> {
     let _ = fs::remove_file(writeback_marker(dir));
     let volumes = crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev, &store.root)?;
-    Ok(volumes
+    let drives = volumes
         .iter()
-        .map(|v| {
-            (
-                Drive {
-                    path: v.disk.clone(),
-                    format: "raw",
-                    readonly: v.readonly,
-                },
-                v.config_entry(),
-            )
+        .flat_map(|v| v.drives())
+        .map(|(path, format, readonly)| Drive {
+            path,
+            format,
+            readonly,
         })
-        .unzip())
+        .collect();
+    Ok((drives, volumes.iter().map(|v| v.config_entry()).collect()))
 }
 
 /// After QEMU exited: apply read-write volumes' changes to the host folders
@@ -1939,6 +1949,24 @@ mod tests {
             .take_while(|_| send_ctl(&early, &big).is_ok())
             .count();
         assert!(sent < 17, "{sent}");
+    }
+
+    #[test]
+    fn rm_keeps_a_container_with_unfinished_copy_back() {
+        let dir = std::env::temp_dir().join(format!("kire-autorm-{}", util::random_hex(6)));
+        fs::create_dir_all(dir.join("vol")).unwrap();
+        fs::write(dir.join("vol/copyback-pending"), b"").unwrap();
+        let state: ContainerState = serde_json::from_value(json!({
+            "id": "x", "name": "c1", "image": "i", "image_digest": "d",
+            "created": "", "created_unix": 0, "status": "exited", "pid": 0,
+            "rootfs": "", "auto_remove": true,
+        }))
+        .unwrap();
+        auto_remove(&dir, &state);
+        assert!(dir.join("vol/copyback-pending").exists());
+        fs::remove_file(dir.join("vol/copyback-pending")).unwrap();
+        auto_remove(&dir, &state);
+        assert!(!dir.exists());
     }
 
     #[test]
