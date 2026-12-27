@@ -556,7 +556,11 @@ pub fn stop(
         &state.id,
         &json!({"t": "signal", "sig": libc::SIGTERM}),
     );
-    let exited = crate::runtime::wait_for_pid_exit(state.pid, timeout_secs * 1000);
+    let mut exited = crate::runtime::wait_for_pid_exit(state.pid, timeout_secs * 1000);
+    if !exited && writeback_marker(dir).exists() {
+        eprintln!("kire: waiting for the container to copy its volumes back");
+        exited = crate::runtime::wait_for_pid_exit(state.pid, 30 * 60 * 1000);
+    }
     if !exited {
         let _ = util::signal_pid(state.pid, libc::SIGKILL);
         let _ = crate::runtime::wait_for_pid_exit(state.pid, 2000);
@@ -1115,6 +1119,10 @@ fn read_ctl(
                 });
             }
             "ready" => t.ready = true,
+            // vm_log is <container>/logs/vm.log: see writeback_marker.
+            "writeback" => {
+                let _ = File::create(vm_log.with_file_name("writeback"));
+            }
             "done" => {
                 t.done = true;
                 if t.outcome.is_none() {
