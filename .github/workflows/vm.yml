@@ -1,7 +1,8 @@
 name: VM kit
 
 # Builds the Linux VM kit (kernel + initramfs) for both architectures, each
-# natively. A vmkit-<N> tag also attaches the tarballs to a draft release.
+# natively. A vmkit-<N> tag also attaches the tarballs, and the exact source
+# tarballs they were built from (GPL), to a draft release.
 on:
   push:
     tags: ['vmkit-*']
@@ -34,14 +35,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libelf-dev libssl-dev lz4 cpio xz-utils bzip2 curl
 
-      - name: Rust for the guest init
+      - name: Rust for the guest init (version from vm/init/rust-toolchain.toml)
         run: |
           if ! command -v rustup >/dev/null; then
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+          cd vm/init && rustup toolchain install && cargo --version
 
       - uses: actions/cache@v6
         with:
@@ -49,6 +50,8 @@ jobs:
           key: vmkit-dl-${{ hashFiles('vm/build-kit.sh') }}
 
       - name: Build the kit
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: vm/build-kit.sh ${{ matrix.arch }}
 
       - name: Test the kit in QEMU
@@ -65,6 +68,14 @@ jobs:
           path: |
             build/kire-vmkit-*-${{ matrix.arch }}.tar.gz
             build/kire-vmkit-*-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
+      # Both architectures build from the same source tarballs.
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x86_64'
+        with:
+          name: vmkit-sources
+          path: build/sources/*
           if-no-files-found: error
 
   release:
@@ -89,5 +100,5 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/* --draft \
               --title "VM kit ${GITHUB_REF_NAME#vmkit-}" \
-              --notes "Linux kernel and guest initramfs for running Linux images in kire. Sources: see SOURCES in each tarball."
+              --notes "Linux kernel and guest initramfs for running Linux images in kire. The source tarballs they were built from are attached; SOURCES in each kit lists them with their SHA-256."
           fi
