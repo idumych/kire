@@ -22,6 +22,8 @@
 //! impl VmVolume { pub fn config_entry(&self) -> serde_json::Value }
 //! pub fn prepare_volumes(work_dir: &Path, mounts: &[MountSpec], first_dev: usize) -> Result<Vec<VmVolume>>
 //! pub fn finish_volumes(volumes: &[VmVolume]) -> Result<()>
+//! // Same, when only the container dir and mounts are at hand:
+//! pub fn finish_mounts(work_dir: &Path, mounts: &[MountSpec]) -> Result<()>
 //! pub fn dev_name(index: usize) -> String   // 0 -> "vda", 2 -> "vdc"
 //! ```
 
@@ -113,6 +115,24 @@ pub fn prepare_volumes(
         });
     }
     Ok(volumes)
+}
+
+/// `finish_volumes` for the volumes `prepare_volumes(work_dir, mounts, _)`
+/// made (the device names don't matter here).
+pub fn finish_mounts(work_dir: &Path, mounts: &[MountSpec]) -> Result<()> {
+    let volumes: Vec<VmVolume> = mounts
+        .iter()
+        .enumerate()
+        .map(|(i, mount)| VmVolume {
+            host: fs::canonicalize(&mount.source).unwrap_or_else(|_| PathBuf::from(&mount.source)),
+            target: mount.target.clone(),
+            readonly: mount.readonly,
+            disk: work_dir.join(format!("vol{i}.raw")),
+            dev: String::new(),
+        })
+        .filter(|volume| volume.disk.is_file())
+        .collect();
+    finish_volumes(&volumes)
 }
 
 /// Sync read-write volumes back into their host folders and delete the disk
@@ -552,7 +572,7 @@ mod tests {
             vols[0].config_entry(),
             serde_json::json!({"dev":"vdc","target":"/work","readonly":true})
         );
-        finish_volumes(&vols).unwrap();
+        finish_mounts(&work, &mounts).unwrap();
         assert!(!vols[0].disk.exists());
         fs::remove_dir_all(&src).ok();
         fs::remove_dir_all(&work).ok();
