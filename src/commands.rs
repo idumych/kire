@@ -600,6 +600,9 @@ pub fn import(store: &Store, file: &Path, reference: &str) -> Result<()> {
 
 pub fn export(store: &Store, reference: &str, file: &Path, gzip: bool) -> Result<()> {
     let image = store.resolve_image(reference)?;
+    if crate::store::is_vm_image(&image.config) {
+        bail!("export of Linux images is not supported (their files live in a VM disk); use `kire save`");
+    }
     let rootfs_dir = store.image_rootfs(&image.digest)?;
     let temp = store
         .tmp_dir()
@@ -699,11 +702,15 @@ pub fn load(store: &Store, input: &Path, tag: Option<String>) -> Result<()> {
     store.put_blob_bytes(digest, &manifest_bytes)?;
 
     let rootfs_staging = staging.join("rootfs");
+    // Linux layers are unpacked by the VM, never on the host.
+    let unpack = !crate::store::is_vm_image(&config);
     let mut size = config_bytes.len() as u64;
     for layer_desc in &manifest.layers {
         let blob = store.blob_path(&layer_desc.digest)?;
         size += fs::metadata(&blob).map(|m| m.len()).unwrap_or(layer_desc.size);
-        layer::apply_layer(&rootfs_staging, &blob, &layer_desc.media_type)?;
+        if unpack {
+            layer::apply_layer(&rootfs_staging, &blob, &layer_desc.media_type)?;
+        }
     }
     let record = ImageRecord {
         digest: digest.to_string(),
@@ -718,7 +725,12 @@ pub fn load(store: &Store, input: &Path, tag: Option<String>) -> Result<()> {
         created: util::now_rfc3339(),
         size,
     };
-    store.save_image(&record, &manifest_bytes, &config_bytes, Some(&rootfs_staging))?;
+    store.save_image(
+        &record,
+        &manifest_bytes,
+        &config_bytes,
+        unpack.then_some(rootfs_staging.as_path()),
+    )?;
     let tag = tag.unwrap_or_else(|| format!("loaded:{}", record.short_digest()));
     let tag = ImageReference::parse(&tag)?.canonical_name();
     store.upsert_tag(&tag, &record.digest)?;
