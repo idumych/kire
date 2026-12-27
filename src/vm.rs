@@ -135,10 +135,51 @@ pub fn detect_accel(arch: Arch) -> Accel {
     if cfg!(target_os = "linux") && device_usable("/dev/kvm") {
         return Accel::Kvm;
     }
-    if !cfg!(target_os = "linux") && arch == Arch::X86_64 && device_usable("/dev/misc/nvmm") {
+    if !cfg!(target_os = "linux")
+        && arch == Arch::X86_64
+        && device_usable("/dev/misc/nvmm")
+        && nvmm_safe(&kernel_version())
+    {
         return Accel::Nvmm;
     }
     Accel::Tcg
+}
+
+/// The running kernel's version string (`uname -v`), e.g. "hrev60072+4685 Dec 27 2026".
+fn kernel_version() -> String {
+    let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut name) } != 0 {
+        return String::new();
+    }
+    let bytes: Vec<u8> = name
+        .version
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Renku kernels before hrev60072+4328 panic when a QEMU NVMM guest exits
+/// (nvmm_haiku.cpp RefCount assert, fixed by RenkuOS/Source#1684). Use NVMM
+/// only on a kernel known to have the fix; anything unrecognised gets TCG.
+fn nvmm_safe(version: &str) -> bool {
+    let Some(rest) = version
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.strip_prefix("hrev"))
+    else {
+        return false;
+    };
+    // Renku's versions are hrevBASE+N; a plain hrevBASE is upstream Haiku,
+    // which doesn't have the fix.
+    let Some((base, extra)) = rest.split_once('+') else {
+        return false;
+    };
+    match (base.parse::<u64>(), extra.parse::<u64>()) {
+        (Ok(base), Ok(extra)) => (base, extra) >= (60072, 4328),
+        _ => false,
+    }
 }
 
 /// `qemu-system-<arch>` from PATH (or `KIRE_QEMU`).
@@ -675,6 +716,19 @@ fn drive_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nvmm_only_on_fixed_renku_kernels() {
+        assert!(super::nvmm_safe(
+            "hrev60072+4685 Dec 27 2026 10:00:00 x86_64"
+        ));
+        assert!(super::nvmm_safe("hrev60072+4328"));
+        assert!(super::nvmm_safe("hrev60073+1"));
+        assert!(!super::nvmm_safe("hrev60072+4327"));
+        assert!(!super::nvmm_safe("hrev60072+3340 Dec 18 2026"));
+        assert!(!super::nvmm_safe("hrev58890 Oct 1 2025"));
+        assert!(!super::nvmm_safe(""));
+    }
+
     use super::*;
 
     #[test]
