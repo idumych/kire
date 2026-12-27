@@ -16,7 +16,7 @@
 #   OUT            where the tarball goes (default: build)
 #   JOBS           parallel jobs (default: nproc)
 #
-# Needs: curl, sha256sum, tar, xz, bzip2, gzip, cpio, make, gcc, flex, bison,
+# Needs: curl, sha256sum, tar, xz, bzip2, gzip, lz4, cpio, make, gcc, flex, bison,
 # libelf and openssl headers, perl. bc is not needed: the kernel build uses
 # the busybox built here.
 set -euo pipefail

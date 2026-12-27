@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev cpio xz-utils bzip2 curl
+            bc bison flex libelf-dev libssl-dev lz4 cpio xz-utils bzip2 curl
 
       - name: Rust for the guest init
         run: |
