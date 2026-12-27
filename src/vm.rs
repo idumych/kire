@@ -146,7 +146,7 @@ pub fn detect_accel(arch: Arch) -> Accel {
 }
 
 /// Why `detect_accel` fell back to TCG, for a warning; `None` when the user
-/// chose TCG with KIRE_VM_ACCEL (or the fallback needs no explanation).
+/// chose TCG with KIRE_VM_ACCEL.
 pub fn tcg_reason(arch: Arch) -> Option<String> {
     if std::env::var_os("KIRE_VM_ACCEL").is_some() {
         return None;
