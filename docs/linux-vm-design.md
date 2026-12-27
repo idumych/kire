@@ -46,6 +46,18 @@ Each tarball contains:
     VERSION         the integer N
     SOURCES         Linux, busybox and e2fsprogs versions and source URLs (GPL)
 
+Built by `vm/build-kit.sh <arch>` (pinned, sha256-checked sources: Linux
+6.12.123, busybox 1.38.0, e2fsprogs 1.47.4, all static against musl 1.2.6)
+and by `.github/workflows/vm.yml` on a `vmkit-<N>` tag (`vm/VERSION` holds N).
+`vm/mkinitramfs.sh INIT BUSYBOX MKE2FS OUT.gz` makes the initramfs alone; it
+also holds `/dev/console` (so PID 1 starts with fds 0-2) and empty `/dev`,
+`/proc`, `/sys`, `/run`, `/tmp`, `/newroot`, `/etc`. busybox links: `sh`,
+`gzip`, `gunzip`, `zcat`, `tar`; any other applet as `/bin/busybox <applet>`.
+busybox has no `mke2fs` applet: `/sbin/mke2fs` is e2fsprogs'. There is no
+udev: find a virtio-serial port by its `/sys/class/virtio-ports/vportNpM/name`
+and open `/dev/vportNpM`. `vm/test-kit.sh` boots a kernel with a test init
+and checks the devices and file systems the init relies on.
+
 `src/vm.rs` pins N and the two SHA-256 sums. `KIRE_VMKIT=/path/to/dir`
 (a directory holding `kernel` and `initramfs.gz`) overrides the download, for
 development. Unpacked kits live in `<store>/vmkit/<N>-<arch>/`.
