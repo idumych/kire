@@ -846,12 +846,15 @@ fn run_vm_tracked(
         command.stdout(Stdio::from(log.try_clone()?));
         command.stderr(Stdio::from(log));
     }
-    unsafe {
-        // Own process group: the terminal's ^C goes to kire, which forwards it.
-        command.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
+    if !matches!(relay, Relay::Quiet) {
+        // Own process group: the terminal's ^C goes to kire, which forwards
+        // it to the command. (Unpack VMs just die with kire.)
+        unsafe {
+            command.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
     }
     let mut child = command
         .spawn()

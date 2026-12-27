@@ -80,12 +80,17 @@ with zeros to a multiple of 512.
 
 ### `unpack` — build an image disk
 
-Host creates an empty qcow2 (`qemu-img create -f qcow2 <f> 64G`) as vda, and
+Host creates an empty qcow2 (like `qemu-img create -f qcow2 <f> 64G`; kire
+writes the qcow2 header itself, so qemu-img is not needed) as vda, and
 attaches the image's layer blobs as vdc… in order.
 
 ```json
-{"mode":"unpack","layers":[{"dev":"vdc","media_type":"application/vnd.oci.image.layer.v1.tar+gzip"}]}
+{"mode":"unpack","layers":[{"dev":"vdc","media_type":"application/vnd.oci.image.layer.v1.tar+gzip"}],"mkfs":true}
 ```
+
+`"mkfs": false` (incremental unpack for `kire build`): vda is a qcow2 backed by
+a previous disk that already holds the ext4; don't run mke2fs, just mount and
+apply the layers. Absent means true.
 
 Init: `mke2fs -t ext4 -q -E lazy_itable_init=1 /dev/vda`, mount it, apply each
 layer in order (gunzip if gzip; OCI whiteouts `.wh.<name>` delete, `.wh..wh..opq`
@@ -146,8 +151,15 @@ build disk (unpack mode, incremental: vda backing = previous disk, one layer).
 
 One `virtio-serial-pci` (`-device virtio-serial-device` on aarch64 virt with
 mmio, or pci there too) with named ports. Each port is a QEMU
-`-chardev socket,path=<sock>,server=on,wait=off` that kire connects to
-(unix sockets in `<store>/run/<id>/`; paths stay short, under 100 bytes).
+`-chardev socket,path=<sock>` (client mode: kire listens on the socket before
+starting QEMU, and QEMU connects while it starts, so no guest output can be
+lost before kire is attached). Sockets live in `<store>/run/<id>/` (paths
+stay short, under 100 bytes), next to `api.sock`, where the container's
+supervisor (the foreground `kire run`, or `kire __supervise`) serves
+`kire exec` and `kire stop`: one line-JSON client per connection sends
+`{"t":"exec",…}` (without "id"; the supervisor assigns one and strips it from
+the replies) then exec_stdin/exec_stdin_eof/exec_signal, or a single
+`{"t":"signal","sig":N}`.
 
 | Port name | Direction | Content |
 |---|---|---|
@@ -192,34 +204,42 @@ the `exit` message; if QEMU dies without one, exit code 125 and the error
 
 ## Host QEMU command (x86_64)
 
-    qemu-system-x86_64 -nodefaults -no-user-config -nographic -no-reboot
-      -accel nvmm|tcg -cpu max (host is not available under nvmm: use max)
+    qemu-system-x86_64 -nodefaults -no-user-config -display none -no-reboot
+      -serial none -monitor none (KIRE_VM_DEBUG=1: -serial stdio, console=ttyS0)
+      -accel nvmm|tcg|kvm -cpu max (host under kvm, for development on Linux)
       -M q35 (try microvm later) -m 512M (option --memory) -smp 2 (--cpus)
       -kernel kernel -initrd initramfs.gz
       -append "console=hvc0 quiet panic=-1 rdinit=/init"
-      -drive if=none,id=vda,file=disk.qcow2,format=qcow2,file.locking=off -device virtio-blk-pci,drive=vda
-      -drive if=none,id=vdb,file=config.raw,format=raw,readonly=on,file.locking=off -device virtio-blk-pci,drive=vdb
-      ... vdc…
-      -device virtio-serial-pci
-      -chardev socket,id=ctl,path=…/ctl.sock,server=on,wait=off  -device virtserialport,chardev=ctl,name=kire.ctl
+      -drive if=none,id=vda,file=disk.qcow2,format=qcow2,file.locking=off -device virtio-blk-pci,drive=vda,addr=0x08.0,multifunction=on
+      -drive if=none,id=vdb,file=config.raw,format=raw,readonly=on,file.locking=off -device virtio-blk-pci,drive=vdb,addr=0x08.1
+      ... vdc… (disk n at slot 0x08+n/8, function n%8: probed, and named, in order)
+      -device virtio-serial-pci,addr=0x02
+      -chardev socket,id=ch_ctl,path=…/ctl.sock  -device virtserialport,chardev=ch_ctl,name=kire.ctl
       (same for stdout, stderr, stdin)
-      -chardev file,id=con,path=…/vm.log -device virtconsole,chardev=con
-      -netdev user,id=n0[,hostfwd=tcp::HOST-:CONT…] -device virtio-net-pci,netdev=n0   (absent for --network none)
-      -device virtio-rng-pci
+      -chardev file,id=con,path=…/vm.log,append=on -device virtconsole,chardev=con
+      -netdev user,id=n0[,hostfwd=tcp::HOST-:CONT…] -device virtio-net-pci,netdev=n0,addr=0x03   (absent for --network none)
+      -device virtio-rng-pci,addr=0x04
 
 aarch64: `qemu-system-aarch64 -M virt -cpu max -accel tcg` (no NVMM on arm64),
 same devices.
 
 The QEMU process is the container's "pid" in `state.json` (so `ps`,
 `is_alive` and `stop`'s kill fallback keep working); state gains
-`"runtime":"linux-vm"`. `stop` sends `signal 15` over ctl, waits the timeout,
-then kills QEMU.
+`"runtime":"linux-vm"`. `stop` sends `signal 15` over ctl (through
+`api.sock`), waits the timeout, then kills QEMU. The container's
+`config.json` keeps the OCI-style `process` section (args, env, cwd,
+`user.username`) plus a `"kire.vm"` object: memory_mb, cpus, network, ports,
+tty, interactive, user, hostname. Logs: `logs/vm.log` (guest console and
+init `log` messages), `logs/qemu.log` (QEMU's own output), `logs/stdio.log`
+(the command's output when detached).
 
 ## CLI changes
 
-- `run`/`create` accept Linux images; new options `--memory`, `--cpus`,
-  `-p HOST:CONTAINER[/tcp]` (Linux only; error on Haiku images),
-  `--network user|none`.
+- `run`/`create` accept Linux images; new options `--memory`/`-m`, `--cpus`,
+  `-p [IP:]HOST:CONTAINER[/tcp|udp]`, `--network user|none` (Linux only; error
+  on Haiku images), and `-i`/`-t` (also on `exec`; accepted and ignored for
+  Haiku images, whose foreground runs already inherit the terminal).
+  `run -d -i` keeps the command's stdin open (never EOF), like `docker run -di`.
 - `kire info` shows the VM kit version, accelerator (nvmm/tcg) and QEMU path.
 - `kire vm fetch` downloads and verifies the kit; `kire vm prune` deletes
   cached image disks.
