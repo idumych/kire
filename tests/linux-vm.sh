@@ -114,6 +114,7 @@ check run.user "1234" kire run --rm -u 1234 "$ALPINE" id -u
 check run.user-name "nobody" kire run --rm -u nobody "$ALPINE" id -un
 check run.stderr-separate "out" kire run --rm "$ALPINE" sh -c 'echo out; echo err >&2'
 check run.stderr-content "err" sh -c "timeout $TO $K run --rm $ALPINE sh -c 'echo out; echo err >&2' 2>&1 >/dev/null | grep -v '^kire:'"
+check run.stdout-large "100000 588895" sh -c "timeout $TO $K run --rm $ALPINE seq 1 100000 | wc -l -c | awk '{print \$1, \$2}'"
 check run.debian "12" kire run --rm "$DEBIAN" sh -c 'cut -d. -f1 /etc/debian_version'
 check run.debian-bash "bash" kire run --rm "$DEBIAN" bash -c 'echo ${BASH##*/}'
 
