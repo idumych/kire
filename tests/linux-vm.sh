@@ -229,6 +229,14 @@ if want build; then
 	else
 		ko build.alpine "kire build failed"
 	fi
+	B3=$WORK/ctx3; mkdir -p "$B3"
+	printf 'FROM %s\nRUN apk add --no-cache jq\n' "$ALPINE" > "$B3/Containerfile"
+	if kire build -t kt/apk:1 "$B3" >"$LOG" 2>&1; then
+		ok build.network-apk-add
+		check build.apk-run "ok" kire run --rm kt/apk:1 sh -c 'echo "{\"a\":\"ok\"}" | jq -r .a'
+	else
+		ko build.network-apk-add "kire build with RUN apk add failed"
+	fi
 	B2=$WORK/ctx2; mkdir -p "$B2"
 	printf 'FROM %s\nRUN exit 7\n' "$ALPINE" > "$B2/Containerfile"
 	check_fail build.failing-run-fails kire build -t kt/bad:1 "$B2"
