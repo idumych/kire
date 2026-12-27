@@ -773,12 +773,12 @@ fn run_vm_tracked(
     let qemu = vm::require_qemu(launch.arch)?;
     let accel = vm::detect_accel(launch.arch);
     if accel == vm::Accel::Tcg && TCG_WARNED.swap(1, Ordering::Relaxed) == 0 {
-        match vm::tcg_reason(launch.arch) {
-            Some(why) => {
-                eprintln!("kire: warning: {why}; the VM runs under TCG and will be slow")
-            }
-            None => eprintln!("kire: using TCG (KIRE_VM_ACCEL)"),
-        }
+        let what = if cfg!(target_os = "linux") {
+            "KVM"
+        } else {
+            "NVMM"
+        };
+        eprintln!("kire: warning: no hardware virtualization ({what}); the VM runs under TCG and will be slow");
     }
     let debug = std::env::var_os("KIRE_VM_DEBUG").is_some();
 
