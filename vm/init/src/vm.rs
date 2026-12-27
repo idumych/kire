@@ -172,19 +172,36 @@ pub fn has_ext4(dev: &str) -> io::Result<bool> {
     Ok(m == [0x53, 0xEF])
 }
 
-pub fn mke2fs(dev: &str) -> R<()> {
-    let st = std::process::Command::new("/sbin/mke2fs")
-        .args([
-            "-t",
-            "ext4",
-            "-q",
-            "-F",
-            "-m",
-            "0",
-            "-E",
-            "lazy_itable_init=1,lazy_journal_init=1",
-            dev,
-        ])
+/// A UUID as mke2fs takes it: 8-4-4-4-12 hex digits.
+pub fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Make ext4 on `dev`. With `uuid`, the filesystem UUID and the directory
+/// hash seed are fixed, so the same image always gives the same filesystem
+/// metadata (its checksums are seeded from the UUID).
+pub fn mke2fs(dev: &str, uuid: Option<&str>) -> R<()> {
+    let mut ext = "lazy_itable_init=1,lazy_journal_init=1".to_string();
+    let mut cmd = std::process::Command::new("/sbin/mke2fs");
+    cmd.args(["-t", "ext4", "-q", "-F", "-m", "0"]);
+    if let Some(u) = uuid {
+        if !is_uuid(u) {
+            return Err(Fail::other(format!("bad filesystem uuid {:?}", u)));
+        }
+        cmd.args(["-U", u]);
+        ext.push_str(",hash_seed=");
+        ext.push_str(u);
+    }
+    let st = cmd
+        .args(["-E", &ext, dev])
         .status()
         .map_err(|e| Fail::other(format!("/sbin/mke2fs: {}", e)))?;
     if !st.success() {
@@ -254,4 +271,20 @@ pub fn error(f: &Fail) {
         ("kind", f.kind.into()),
         ("msg", f.msg.clone().into()),
     ]));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uuids() {
+        assert!(super::is_uuid("0123abcd-4567-89ab-CDEF-0123456789ab"));
+        for bad in [
+            "",
+            "0123abcd45678-9ab-cdef-0123456789ab",
+            "-E x",
+            "0123abcd-4567-89ab-cdef-0123456789a,",
+        ] {
+            assert!(!super::is_uuid(bad), "{}", bad);
+        }
+    }
 }

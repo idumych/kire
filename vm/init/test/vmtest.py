@@ -292,6 +292,88 @@ def test_debian_image():
            "debian: %r %r" % (code, vm.out), vm)
 
 
+def test_debian_symlinks():
+    """debian:bookworm-slim has /var/run -> /run (absolute). A volume or a
+    WORKDIR under it must land in the container's /run, not init's; a
+    symlinked /etc/resolv.conf is mounted over at its target and kept."""
+    layers = fetch_image("library/debian", "bookworm-slim")
+    extra = os.path.join(ARGS.work, "resolv-link.tar")
+    bio = io.BytesIO()
+    with tarfile.open(fileobj=bio, mode="w") as t:
+        ti = tarfile.TarInfo("etc/resolv.conf")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/run/resolvconf/resolv.conf"
+        t.addfile(ti)
+    with open(extra, "wb") as f:
+        f.write(bio.getvalue())
+    img = unpack_image("debian-links", layers + [[extra, "application/vnd.oci.image.layer.v1.tar"]])
+    vol = os.path.join(ARGS.work, "vol-varrun.raw")
+    data = tar_bytes({"keep": b"from the volume\n"})
+    with open(vol, "wb") as f:
+        f.write(data)
+        f.truncate(len(data) + (16 << 20))
+    disk = os.path.join(ARGS.work, "debian-links.disk")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    make_disk(disk, 4 << 30, backing=img)
+    script = ("readlink /var/run; pwd; ls -d /run/w; cat /var/run/app/keep /run/app/keep; "
+              "readlink /etc/resolv.conf; cat /etc/resolv.conf")
+    vm = VM("debian-links", run_cfg(["/bin/sh", "-c", script], cwd="/var/run/w",
+                                    volumes=[{"dev": "vdc", "target": "/var/run/app", "readonly": True}]),
+            [(disk, disk_fmt(), False), (vol, "raw", True)])
+    code = exit_code(vm)
+    vm.finish()
+    want = (b"/run\n/run/w\n/run/w\nfrom the volume\nfrom the volume\n"
+            b"/run/resolvconf/resolv.conf\nnameserver 10.0.2.3\n")
+    expect(code == 0 and vm.out["stdout"] == want, "debian links: %r %r" % (code, vm.out), vm)
+    # The image's link is still there on the next boot of the same disk.
+    vm = VM("debian-links2", run_cfg(["readlink", "/etc/resolv.conf"]), [(disk, disk_fmt(), False)])
+    exit_code(vm)
+    vm.finish()
+    expect(vm.out["stdout"] == b"/run/resolvconf/resolv.conf\n", "link after reboot: %r" % vm.out, vm)
+
+
+def test_unpack_bad_gzip():
+    """A gzip layer whose tar ends cleanly but whose CRC is wrong fails."""
+    good = gzip.compress(tar_bytes({"f": b"x" * 5000}))
+    bad = bytearray(good)
+    bad[-6] ^= 1  # inside the CRC-32 trailer
+    p = os.path.join(ARGS.work, "badcrc.tar.gz")
+    with open(p, "wb") as f:
+        f.write(bad)
+    img = os.path.join(ARGS.work, "badcrc.img")
+    if os.path.exists(img):
+        os.unlink(img)
+    make_disk(img, 1 << 30)
+    vm = VM("badcrc", {"mode": "unpack", "layers": [
+        {"dev": "vdc", "media_type": "application/vnd.oci.image.layer.v1.tar+gzip"}]},
+        [(img, disk_fmt(), False), (p, "raw", True)], network=False)
+    m = vm.wait_type("done")
+    vm.finish()
+    expect(m["t"] == "error" and "gzip" in m.get("msg", ""), "bad CRC accepted: %r" % m, vm)
+
+
+def test_unpack_uuid():
+    """"uuid" fixes the filesystem UUID and hash seed."""
+    if not shutil.which("dumpe2fs"):
+        log("   (skipped: needs dumpe2fs)")
+        return
+    path, media = fetch_alpine().split("\n")
+    uuid = "0123abcd-4567-89ab-cdef-0123456789ab"
+    img = os.path.join(ARGS.work, "uuid.img")
+    with open(img, "wb") as f:
+        f.truncate(0)
+        f.truncate(1 << 30)
+    vm = VM("uuid", {"mode": "unpack", "uuid": uuid, "layers": [{"dev": "vdc", "media_type": media}]},
+            [(img, "raw", False), (path, "raw", True)], network=False)
+    m = vm.wait_type("done")
+    vm.finish()
+    expect(m["t"] == "done", "unpack with uuid: %r" % m, vm)
+    out = subprocess.run(["dumpe2fs", "-h", img], capture_output=True, text=True).stdout
+    expect("Filesystem UUID:          " + uuid in out and "Directory Hash Seed:      " + uuid in out,
+           "uuid: %s" % out[:800])
+
+
 def image_disk():
     """The alpine image disk, made by unpack mode (test_unpack)."""
     p = os.path.join(ARGS.work, "alpine.img")
@@ -737,7 +819,8 @@ def test_orphans():
 
 
 TESTS = ["unpack", "unpack_nomkfs", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
-         "stdin", "stdin_bytes", "exec_and_signal", "build_noop_and_workdir", "volumes", "build", "persist", "orphans", "python_image", "debian_image"]
+         "stdin", "stdin_bytes", "exec_and_signal", "build_noop_and_workdir", "volumes", "build", "persist", "orphans", "python_image", "debian_image",
+         "debian_symlinks", "unpack_bad_gzip", "unpack_uuid"]
 
 
 def main():

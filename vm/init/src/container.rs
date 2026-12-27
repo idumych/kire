@@ -896,7 +896,7 @@ pub fn container(cfg: &Value, build: bool, ports: vm::Ports) -> R<()> {
         fs::create_dir_all("/scratch")?;
         sys::mount("/dev/vda", Path::new("/lower"), "ext4", libc::MS_RDONLY, "")?;
         let scratch = format!("/dev/{}", non_empty(cfg.str_of("scratch_dev"), "vdd"));
-        vm::mke2fs(&scratch)?;
+        vm::mke2fs(&scratch, None)?;
         sys::mount(&scratch, Path::new("/scratch"), "ext4", 0, "noinit_itable")?;
         fs::create_dir_all("/scratch/upper")?;
         fs::create_dir_all("/scratch/work")?;
