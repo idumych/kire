@@ -365,6 +365,32 @@ Defaults to `$HOME/.local/share/kire`. Override with `--root DIR` or
 Registry credentials default to `$HOME/.config/kire/auth.json` and can be
 overridden with `KIRE_AUTHFILE`.
 
+## Testing Linux images on Renku
+
+`tests/linux-vm.sh` is an end-to-end check of Linux images, run on Renku
+itself: pull (alpine, debian), run, exit codes, stdin, `-it`, `-d` with
+`ps`/`logs`/`exec`/`stop`/`start`/`rm`, `-p`, `--network none`, `-v` (read-only
+and read-write), `kire build` FROM alpine, `save`/`load`, and a Haiku image
+next to them. It prints PASS/FAIL per check and exits non-zero on failure. It
+uses its own store (`~/kire-test-root`), so your images are left alone.
+
+```sh
+sh tests/linux-vm.sh                    # inside Renku
+T_ONLY="run exit" sh tests/linux-vm.sh  # only some checks
+```
+
+From a development machine, `tests/run-on-renku.sh [REF]` copies a git ref
+into a Renku VM over SSH (`VM=<ssh alias>`), builds it with
+`cargo build --release` and runs the checks there; `KIT=<dir>` uses a local
+kernel + initramfs as `KIRE_VMKIT`, `ACCEL=tcg` forces software emulation.
+The `-it` checks need a terminal, so the runner calls them over `ssh -tt`.
+
+Measured in a Renku x86_64 VM that itself runs under KVM (nested NVMM), which
+is much slower than Renku on real hardware: the guest kernel reaches its init
+in about 10 s under NVMM (about 2 s under TCG: port I/O exits are expensive
+when nested), and `kire run --rm alpine echo hi` takes about 9 s including
+the first unpack of the image.
+
 ## Legal
 
 Haiku is a registered trademark of Haiku, Inc.
