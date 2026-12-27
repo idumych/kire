@@ -1,7 +1,7 @@
 # Running Linux images in kire: design
 
-Status: working design for the `linux-vm` branch of idumych/kire. It fixes
-the interfaces between the parts so they can be written in parallel.
+How kire runs and builds Linux images, and the interfaces between its parts:
+the VM kit, the guest init (`vm/init`) and the host side (`src/vm*.rs`).
 
 ## Goal
 
@@ -21,22 +21,24 @@ Linux layers are **never unpacked on the host**: BFS can't hold device nodes,
 Linux xattrs/capabilities or OCI whiteout semantics faithfully. The guest
 unpacks them into ext4 itself.
 
-## Pieces and owners
+## Pieces
 
-| Piece | Where | Owner |
-|---|---|---|
-| VM kit: Linux kernel, static busybox, static `mke2fs`, initramfs, CI that builds and releases it | `vm/` (kernel config, build scripts), `.github/workflows/vm.yml` | agent **kit** |
-| Guest init (PID 1 in the VM): modes, protocol, mounts, network, users, signals, exec | `vm/init/` (Rust, std only + libc, static musl) | agent **init** |
-| Host runtime: fetch kit, disks, QEMU command line, stdio relay, lifecycle (create/start/run/supervise/stop/rm/logs/ps/inspect/exec host side), ports, `--network none` | `src/vm.rs`, `src/vmrun.rs`, hooks in `container.rs`, `commands.rs`, `main.rs`, `registry.rs` | agent **host** |
-| Volumes (`-v`) for Linux containers, `kire build` with a Linux `FROM`, push of built Linux images | `src/vmvol.rs`, `build.rs` | agent **build** |
-| Renku test VM, building kire there, end-to-end tests, README section | `tests/linux-vm.sh`, README | agent **test** |
+| Piece | Where |
+|---|---|
+| VM kit: Linux kernel, static busybox, static `mke2fs`, initramfs, CI that builds and releases it | `vm/` (kernel config, build scripts), `.github/workflows/vm.yml` |
+| Guest init (PID 1 in the VM): modes, protocol, mounts, network, users, signals, exec | `vm/init/` (Rust, std only + libc, static musl) |
+| Host runtime: fetch kit, disks, QEMU command line, stdio relay, lifecycle (create/start/run/supervise/stop/rm/logs/ps/inspect/exec host side), ports, `--network none` | `src/vm.rs`, `src/vmrun.rs`, hooks in `container.rs`, `commands.rs`, `main.rs`, `registry.rs` |
+| Volumes (`-v`) for Linux containers, `kire build` with a Linux `FROM` | `src/vmvol.rs`, `src/build.rs`, `src/vmbuild.rs` |
+| End-to-end tests (run on Renku OS) | `tests/linux-vm.sh`, `tests/run-on-renku.sh` |
 
 ## The VM kit (contract between kit, init, host)
 
-Released as GitHub release assets on idumych/kire, tag `vmkit-<N>` (N an
-integer, starting at 1):
+Released as GitHub release assets of the kire repository, tag `vmkit-<N>`
+(N an integer, starting at 1), by `.github/workflows/vm.yml`:
 
     kire-vmkit-<N>-x86_64.tar.gz   kire-vmkit-<N>-aarch64.tar.gz
+    (+ .sha256 files, and the exact source tarballs the kits were built from:
+    linux, busybox, e2fsprogs, musl)
 
 Each tarball contains:
 
@@ -44,7 +46,9 @@ Each tarball contains:
     initramfs.gz    newc cpio, gzip: /init (the guest init), /bin/busybox,
                     /sbin/mke2fs, busybox symlinks it needs
     VERSION         the integer N
-    SOURCES         Linux, busybox and e2fsprogs versions and source URLs (GPL)
+    SOURCES         versions, upstream URLs and SHA-256 of the sources (Linux,
+                    busybox, e2fsprogs, musl), which are also attached to the
+                    same release
 
 Built by `vm/build-kit.sh <arch>` (pinned, sha256-checked sources: Linux
 6.12.123, busybox 1.38.0, e2fsprogs 1.47.4, all static against musl 1.2.6)
@@ -102,7 +106,10 @@ attaches the image's layer blobs as vdc… in order.
 
 `"mkfs": false` (incremental unpack for `kire build`): vda is a qcow2 backed by
 a previous disk that already holds the ext4; don't run mke2fs, just mount and
-apply the layers. Absent means true.
+apply the layers. `true` always formats; absent formats only a vda without
+an ext2/3/4 superblock (details under "Guest init" below). Optional
+`"uuid"` (8-4-4-4-12 hex): the new filesystem's UUID and directory hash
+seed, so unpacking the same image twice gives the same filesystem metadata.
 
 Init: `mke2fs -t ext4 -q -E lazy_itable_init=1 /dev/vda`, mount it, apply each
 layer in order (gunzip if gzip; OCI whiteouts `.wh.<name>` delete, `.wh..wh..opq`
@@ -135,17 +142,17 @@ container's changes persist across stop/start and vanish with `rm`.
 Init: mount vda as `/newroot` (ext4), mount proc, sysfs, devtmpfs,
 devpts (`newinstance,ptmxmode=0666`), `/dev/shm` tmpfs, cgroup2 into it; set
 hostname; if network is `user`: bring up `lo`, `eth0` 10.0.2.15/24, default
-route 10.0.2.2, write `/etc/resolv.conf` from `dns` and `/etc/hosts` with the
-hostname unless the image's files are bind-mount-style read-only; mount
-volumes (below); chroot; resolve user; spawn the command (stdio below);
+route 10.0.2.2, bind-mount `/etc/resolv.conf` (from `dns`), `/etc/hosts`
+and `/etc/hostname`; mount volumes (below); chroot; resolve user; spawn the
+command (stdio below);
 forward signals; reap; when the command exits: report the exit code, sync,
 unmount, power off.
 
 ### `build` — one `RUN` step of `kire build`
 
 vda = a fresh qcow2 whose backing file is the current build image disk (so the
-step sees the full image). vdc = an empty raw file (host creates it, size given
-in config) that receives the layer.
+step sees the full image). vdc = an empty disk (a qcow2 the host creates,
+`layer_max` + 8 bytes) that receives the layer.
 
 ```json
 {"mode":"build", "...all run keys...", "layer_dev":"vdc", "layer_max":1073741824}
@@ -180,8 +187,13 @@ No `KIREVOL1` => the folder is left untouched with a warning.
   headers (whiteouts applied); no layer is unpacked.
 - RUN: the build disk (base `linux.qcow2`, then incremental unpack-mode
   disks, one per run of new layers) gets a fresh qcow2 on top as vda;
-  vdc = raw output of `KIRE_BUILD_LAYER_MAX` (default 1 GiB) + 8 bytes;
-  vdd = blank qcow2 scratch. A step whose layer has no entries is recorded
+  vdc = output qcow2 of `KIRE_BUILD_LAYER_MAX` (default 1 GiB, at most
+  64 GiB) + 8 bytes, which takes only the space the layer does (BFS has no
+  sparse files, so a raw file would be written out in full); kire reads it
+  back itself; vdd = blank qcow2 scratch.
+- COPY/ADD options: `--chown` and `--chmod` (octal; also applied to copied
+  directories), ARG/ENV-expanded. Any other option (`--from`, `--link`, …)
+  is an error rather than being ignored. A step whose layer has no entries is recorded
   as an empty-layer history entry.
 - ADD does not fetch URLs or unpack local archives (same as for Haiku).
 
@@ -297,11 +309,8 @@ init `log` messages), `logs/qemu.log` (QEMU's own output), `logs/stdio.log`
 
 ## Conventions
 
-- Commits: author "Ian <idumych@gmail.com>", trailer
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-- Match kire's style: anyhow, small free functions, no new crates unless
-  unavoidable (ask first). The guest init uses std + libc only.
-- `cargo fmt`, `cargo clippy` clean where the existing code is.
+- Match kire's style: anyhow, small free functions, no new crates. The
+  guest init uses std + libc only.
 
 ## Guest init: what it implements (vm/init)
 
@@ -328,7 +337,8 @@ does (a vda without an ext4 filesystem is then an error); absent, vda gets
 `mke2fs` only when it has no ext2/3/4 superblock. So "incremental unpack"
 is: new qcow2 backed by the previous disk as vda (`"mkfs": false`), the
 one new layer as vdc. Compression is detected from the blob's first bytes
-(gzip, or plain tar); zstd is refused with an error. Whiteouts follow the
+(gzip, or plain tar); zstd is refused with an error, and so is any gzip
+error (bad CRC or length), even when the tar inside ended cleanly. Whiteouts follow the
 OCI spec (they never remove entries of the same layer; opaque dirs keep what
 the same layer adds, before or after the marker). Kept: owner, mode incl.
 setuid, mtime, xattrs (`SCHILY.xattr.*`), char/block devices, fifos, hard
@@ -341,7 +351,11 @@ ptmx→pts/ptmx, fd/stdin/stdout/stderr links, `pts` (devpts newinstance) and
 (read-only), cgroup2 at `/sys/fs/cgroup`. `/etc/hosts`, `/etc/hostname`,
 `/etc/resolv.conf` are bind-mounted from files in init's own tmpfs (the
 image's files are not changed; an absent file gets an empty stub; a
-symlink there is replaced by the stub). `"dns": []` with network `user`
+symlink there is followed inside the container root and the mount goes on
+its target, created empty if missing, as runc does). Mount points and the
+missing `cwd` are looked up inside the container root too: symlinks in the
+path (Debian's `/var/run -> /run`) resolve as the container sees them,
+never to init's own directories. `"dns": []` with network `user`
 → `nameserver 10.0.2.3`. Env: PATH, HOSTNAME, HOME (from passwd) and, with
 tty, TERM=xterm are added when missing. A missing `cwd` is created (every missing component) owned by the
 resolved uid:gid, as BuildKit does for WORKDIR, in run and build mode. User
