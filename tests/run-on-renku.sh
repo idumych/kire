@@ -4,7 +4,7 @@
 #   tests/run-on-renku.sh [REF]          (default REF: HEAD)
 #
 # Environment:
-#   VM        ssh host alias of the Renku VM (default kire1)
+#   VM        ssh host alias of the Renku VM (required)
 #   KIT       local directory with kernel + initramfs.gz to use as KIRE_VMKIT
 #             (copied into the VM); unset: kire's own kit (released or cached)
 #   ACCEL     KIRE_VM_ACCEL for the run (nvmm|tcg; default: kire decides)
@@ -15,7 +15,7 @@
 # /boot/home/kire-test-root. Exit status: that of linux-vm.sh.
 set -eu
 REF=${1:-HEAD}
-VM=${VM:-kire1}
+VM=${VM:?set VM to the ssh host alias of a Renku VM}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 DEST=/boot/home/src/kire-test-run
 REV=$(git -C "$HERE" rev-parse --short "$REF")
