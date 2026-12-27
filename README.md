@@ -81,9 +81,10 @@ kire uses **NVMM** acceleration on Renku kernels hrev60072+4328 or newer
 and falls back to QEMU's slower software emulation (TCG) otherwise.
 `KIRE_VM_ACCEL=nvmm|tcg` overrides. `kire info` shows what it picked.
 
-**Status:** work in progress. Tested end to end on a Linux host under KVM;
-testing on Renku x86_64 is under way. aarch64 kits are built but not yet
-tested with kire. The full design is in
+**Status:** work in progress. Tested end to end on Renku x86_64
+(hrev60072+4685, in a VM, under both NVMM and TCG; `tests/linux-vm.sh`, 73
+checks) and on a Linux host under KVM. Not yet tested: Renku on real
+hardware, aarch64, and `kire push` of a Linux image. The full design is in
 [docs/linux-vm-design.md](docs/linux-vm-design.md).
 
 ## Features
