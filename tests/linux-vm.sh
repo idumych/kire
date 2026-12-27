@@ -130,7 +130,8 @@ check stdin.pipe "x" sh -c "echo x | timeout $TO $K run -i --rm $ALPINE cat"
 check stdin.large "20000 108894" sh -c "seq 1 20000 | timeout $TO $K run -i --rm $ALPINE sh -c 'wc -l -c' | awk '{print \$1, \$2}'"
 check stdin.late-read "x" sh -c "echo x | timeout $TO $K run -i --rm $ALPINE sh -c 'sleep 3; cat'"
 if want stdin.exit-while-open; then
-	t0=$(date +%s); out=$(sleep 60 | timeout $TO "$K" run -i --rm "$ALPINE" echo done 2>"$LOG"); t1=$(date +%s)
+	# time kire itself: the shell waits for the whole pipeline, sleep included
+	t0=$(date +%s); out=$(sleep 60 | { timeout $TO "$K" run -i --rm "$ALPINE" echo done 2>"$LOG"; date +%s > "$WORK/t1"; }); t1=$(cat "$WORK/t1")
 	if [ "$out" = done ] && [ $((t1 - t0)) -lt 45 ]; then ok stdin.exit-while-open
 	else ko stdin.exit-while-open "got '$out' after $((t1 - t0)) s: kire should return when the command exits, not wait for stdin EOF"; fi
 fi
