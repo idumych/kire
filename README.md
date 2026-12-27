@@ -22,10 +22,69 @@ alpine:latest        9a02d613f3a6   linux/amd64    3.7 MiB    ...
 haiku:latest         b51634a2ded4   haiku/amd64    92.8 MiB   ...
 ```
 
-Linux images can be stored, tagged, exported, inspected, and pushed, but they
-cannot be executed on Haiku: there is no Linux syscall emulation here. The
-engine executes **Haiku binaries**, with Haiku's native `chroot()` as the
-isolation primitive.
+Haiku images run as **Haiku binaries**, with Haiku's native `chroot()` as the
+isolation primitive. Linux images run too, each in its own small Linux VM:
+see the next section.
+
+## Linux images (added in this fork)
+
+This fork (the `linux-vm` branch of
+[idumych/kire](https://github.com/idumych/kire)) lets kire **run Linux
+images**, not just store them. The same commands work for both kinds:
+
+```
+$ kire run --rm alpine:3.20 echo hello from Linux
+hello from Linux
+$ kire run -d --name web -p 8080:80 busybox:1.36 httpd -f -p 80
+$ kire exec web ls /
+$ kire build -t myapp .        # FROM alpine, RUN apk add …, COPY …
+```
+
+**How it works.** Renku has no Linux compatibility layer, so kire does what
+podman does on macOS: every Linux container gets its own small virtual
+machine, started with QEMU.
+
+- **A VM kit** (`vm/`): a Linux 6.12 LTS kernel with everything built in, and
+  a tiny initramfs holding kire's guest init, a static busybox and `mke2fs`.
+  GitHub Actions builds it for x86_64 and aarch64 from pinned, checksummed
+  sources and publishes it as a release (`vmkit-N`); `kire vm fetch`
+  downloads and verifies it.
+- **The guest init** (`vm/init/`, Rust, static musl): PID 1 inside the VM. It
+  reads a small config disk, mounts the container's disk, sets up `/dev`,
+  the network, the hostname and the user, runs the command, relays its
+  stdin/stdout/stderr, forwards signals, runs `kire exec` sessions, reports
+  the exit code and powers the VM off.
+- **Layers are unpacked inside Linux, not on BFS.** BFS can't hold Linux
+  device nodes, ownership and xattrs faithfully, so the first run of an image
+  boots the VM in "unpack" mode, which applies the OCI layers (whiteouts
+  included) to an ext4 disk. That disk is kept as a qcow2 file and shared
+  read-only by all containers of the image; each container writes to its own
+  qcow2 overlay, so its changes survive `stop`/`start`.
+- **The host side** (`src/vm.rs`, `src/vmrun.rs`): kire builds the QEMU
+  command line, talks to the guest over virtio-serial ports (a JSON control
+  channel plus stdin, stdout and stderr), and keeps the usual container
+  lifecycle: `run`, `-it`, `-d`, `logs`, `ps`, `exec`, `stop`, `start`, `rm`.
+  New options for Linux images: `-p HOST:CONTAINER`, `--network user|none`,
+  `--memory`, `--cpus`.
+- **Volumes** (`src/vmvol.rs`): `-v HOST:CONTAINER[:ro]` copies the folder
+  into the VM at start and, for read-write volumes, copies the changes back
+  when the container exits. They aren't live shared folders: Renku's QEMU has
+  no 9p/virtiofs host side.
+- **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
+  `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
+  overlay; the changes come back as an OCI layer. The result is a normal
+  linux image you can `run`, `save` and `push`.
+
+**Needs:** `qemu` and `qemu-img` from HaikuPorts (`pkgman install qemu`).
+kire uses **NVMM** acceleration on Renku kernels hrev60072+4328 or newer
+(older ones crash when an NVMM guest exits; fixed by RenkuOS/Source#1684),
+and falls back to QEMU's slower software emulation (TCG) otherwise.
+`KIRE_VM_ACCEL=nvmm|tcg` overrides. `kire info` shows what it picked.
+
+**Status:** work in progress. Tested end to end on a Linux host under KVM;
+testing on Renku x86_64 is under way. aarch64 kits are built but not yet
+tested with kire. The full design is in
+[docs/linux-vm-design.md](docs/linux-vm-design.md).
 
 ## Features
 
