@@ -305,11 +305,16 @@ the command blocks on output. Init writes all of the command's output to
 the ports **before** it sends `exit`; the host should keep draining
 `stdout`/`stderr` until QEMU has exited, then use the `exit` code.
 
-**ready** is sent in every mode, right after the config block was read.
-In `unpack` mode the host gets `ready`, then `done` (or `error`).
+**ready** is sent in every mode, right after the config block was read;
+all four ports are open by then. QEMU drops host→guest bytes written
+before the guest opened its port, so the host must not write to
+`kire.stdin` (or ctl) before `ready`. In `unpack` mode the host gets
+`ready`, then `done` (or `error`).
 
-**unpack.** vda gets `mke2fs` only when it has no ext2/3/4 superblock, so
-"incremental unpack" is: new qcow2 backed by the previous disk as vda, the
+**unpack.** Optional `"mkfs"`: `true` always formats vda, `false` never
+does (a vda without an ext4 filesystem is then an error); absent, vda gets
+`mke2fs` only when it has no ext2/3/4 superblock. So "incremental unpack"
+is: new qcow2 backed by the previous disk as vda (`"mkfs": false`), the
 one new layer as vdc. Compression is detected from the blob's first bytes
 (gzip, or plain tar); zstd is refused with an error. Whiteouts follow the
 OCI spec (they never remove entries of the same layer; opaque dirs keep what
@@ -326,15 +331,21 @@ ptmx→pts/ptmx, fd/stdin/stdout/stderr links, `pts` (devpts newinstance) and
 image's files are not changed; an absent file gets an empty stub; a
 symlink there is replaced by the stub). `"dns": []` with network `user`
 → `nameserver 10.0.2.3`. Env: PATH, HOSTNAME, HOME (from passwd) and, with
-tty, TERM=xterm are added when missing. `cwd` is created if missing. User
+tty, TERM=xterm are added when missing. A missing `cwd` is created (every missing component) owned by the
+resolved uid:gid, as BuildKit does for WORKDIR, in run and build mode. User
 strings resolve like runc: unknown names are an error (kind `other`),
 unknown numeric uids run with gid 0. The command runs as a session leader
 (`setsid`); `signal` goes to its process group (falls back to the pid).
 When it exits, everything else in the VM is killed (SIGKILL), output is
 flushed, rw volumes are written back, then `exit` is sent. `exit` code is
 the status, or 128+signal. `"stdin": true` gives the command a pipe (or the
-pty) fed from `kire.stdin`; after `{"t":"stdin_eof"}` init drains the port
-until it has been quiet for 100 ms, then closes the pipe (tty: sends ^D).
+pty) fed from `kire.stdin`. `{"t":"stdin_eof","bytes":N}`: init forwards
+exactly N bytes (counted from the start) and then closes the pipe (tty:
+sends ^D); if fewer have arrived and the port stays silent for 2 s, it logs
+"stdin: X of N bytes arrived" and closes anyway. Without `bytes`, it drains
+the port until it has been quiet for 100 ms. The host must keep its end of
+the stdin socket open until QEMU exits: when the socket closes, QEMU drops
+whatever it has not passed to the guest yet.
 A command that can't be started gives `{"t":"error","kind":"notfound"}`
 (not found in PATH) or `"other"`, after `ready`.
 
@@ -355,7 +366,9 @@ blank; init runs mke2fs on it), volumes after those. If the command exits
 of uncompressed tar (entries relative, dirs end in `/`, no `./` entry;
 whiteouts as empty `.wh.<name>` files, opaque dirs as `<dir>/.wh..wh..opq`;
 overlay's own `trusted.overlay.*` xattrs dropped; the mount points and stub
-files init created, if still empty, are left out). Then `exit` (code 0) and
+files init created, if still empty, are left out, and so are dirs that are
+in upper only because of copy-up: same mode and owner as in lower, not
+opaque, nothing packed below them. A `RUN true` gives an empty tar. Then `exit` (code 0) and
 `done`. A nonzero exit: `exit` only, no layer. If the layer does not fit in
 `layer_max` or on the disk: `error` (kind `other`), no `exit`.
 

@@ -243,6 +243,51 @@ pub struct PackOptions {
     /// Relative paths to leave out if they are still an empty file or an
     /// empty dir (mount points and stub files init itself created).
     pub skip_if_empty: HashSet<Vec<u8>>,
+    /// Overlay lower dir: an upper dir that only exists because something
+    /// under it was copied up and is left out (same mode and owner as in
+    /// lower, not opaque, nothing to pack below it) is left out too, so a
+    /// `RUN true` gives an empty layer.
+    pub lower: Option<PathBuf>,
+}
+
+fn is_stub(opt: &PackOptions, rel: &[u8], path: &Path, m: &fs::Metadata) -> io::Result<bool> {
+    let ft = m.file_type();
+    Ok(opt.skip_if_empty.contains(rel)
+        && ((ft.is_file() && m.len() == 0)
+            || (ft.is_dir() && fs::read_dir(path)?.next().is_none())))
+}
+
+/// See `PackOptions::lower`.
+fn unchanged_dir(root: &Path, rel: &[u8], m: &fs::Metadata, opt: &PackOptions) -> io::Result<bool> {
+    let Some(lower) = &opt.lower else {
+        return Ok(false);
+    };
+    let Ok(lm) = fs::symlink_metadata(join(lower, rel)) else {
+        return Ok(false);
+    };
+    let path = join(root, rel);
+    if !lm.is_dir()
+        || (lm.mode(), lm.uid(), lm.gid()) != (m.mode(), m.uid(), m.gid())
+        || sys::lgetxattr(&path, b"trusted.overlay.opaque")?.as_deref() == Some(b"y")
+    {
+        return Ok(false);
+    }
+    for e in fs::read_dir(&path)? {
+        let e = e?;
+        let mut crel = rel.to_vec();
+        crel.push(b'/');
+        crel.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(
+            e.file_name().as_os_str(),
+        ));
+        let cm = fs::symlink_metadata(e.path())?;
+        if is_stub(opt, &crel, &e.path(), &cm)? {
+            continue;
+        }
+        if !(cm.is_dir() && unchanged_dir(root, &crel, &cm, opt)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Write the contents of `root` (not `root` itself) as tar entries.
@@ -274,9 +319,8 @@ fn pack_dir<W: Write>(
         let path = join(root, &rel);
         let m = ctx(fs::symlink_metadata(&path), "stat", &path)?;
         let ft = m.file_type();
-        if opt.skip_if_empty.contains(&rel)
-            && ((ft.is_file() && m.len() == 0)
-                || (ft.is_dir() && fs::read_dir(&path)?.next().is_none()))
+        if is_stub(opt, &rel, &path, &m)?
+            || (opt.overlay && ft.is_dir() && unchanged_dir(root, &rel, &m, opt)?)
         {
             continue;
         }
@@ -512,6 +556,7 @@ mod tests {
         let opt = PackOptions {
             overlay: false,
             skip_if_empty: [b"empty-stub".to_vec()].into_iter().collect(),
+            lower: None,
         };
         pack(&src, &mut w, &opt).unwrap();
         let tar = w.finish().unwrap();
@@ -562,6 +607,7 @@ mod tests {
         let opt = PackOptions {
             overlay: true,
             skip_if_empty: HashSet::new(),
+            lower: None,
         };
         pack(&up, &mut w, &opt).unwrap();
         let tar = w.finish().unwrap();

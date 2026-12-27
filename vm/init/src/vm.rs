@@ -99,6 +99,28 @@ pub fn early_setup() {
     let _ = fs::create_dir_all("/run/kire");
 }
 
+/// The kire.* ports, all opened before init sends "ready": bytes the host
+/// writes to a port the guest has not opened yet are dropped by QEMU.
+pub struct Ports {
+    /// ctl, for reading (writing goes through `send`).
+    pub ctl: File,
+    pub stdout: File,
+    pub stderr: File,
+    pub stdin: File,
+}
+
+pub fn open_ports() -> io::Result<Ports> {
+    let ctl = find_port("kire.ctl", Duration::from_secs(10))?;
+    let ports = Ports {
+        ctl: ctl.try_clone()?,
+        stdout: find_port("kire.stdout", Duration::from_secs(5))?,
+        stderr: find_port("kire.stderr", Duration::from_secs(5))?,
+        stdin: find_port("kire.stdin", Duration::from_secs(5))?,
+    };
+    set_ctl(ctl);
+    Ok(ports)
+}
+
 /// /dev/vportNpM whose /sys/class/virtio-ports/vportNpM/name is `name`.
 pub fn find_port(name: &str, wait: Duration) -> io::Result<File> {
     let start = Instant::now();
