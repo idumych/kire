@@ -298,9 +298,9 @@ fn stdin_relay(mut port: File, mut sink: Sink, eof: Arc<AtomicU64>) {
     let mut buf = vec![0u8; 32 * 1024];
     let mut total: u64 = 0;
     let mut last_data = Instant::now();
-    // With a byte count, bytes that never come (QEMU drops what the host
-    // writes before init opened the port) must not hang the command:
-    // give up after 2 s without data.
+    // With a byte count, bytes that never come (QEMU discards what the host
+    // wrote before init opened the port if the host closed its socket
+    // meanwhile) must not hang the command: give up after 2 s without data.
     let done = |total: u64, quiet: bool, last: Instant| match eof.load(Ordering::SeqCst) {
         EOF_NONE => false,
         EOF_DRAIN => quiet,

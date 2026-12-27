@@ -62,9 +62,16 @@ udev: find a virtio-serial port by its `/sys/class/virtio-ports/vportNpM/name`
 and open `/dev/vportNpM`. `vm/test-kit.sh` boots a kernel with a test init
 and checks the devices and file systems the init relies on.
 
-`src/vm.rs` pins N and the two SHA-256 sums. `KIRE_VMKIT=/path/to/dir`
-(a directory holding `kernel` and `initramfs.gz`) overrides the download, for
-development. Unpacked kits live in `<store>/vmkit/<N>-<arch>/`.
+`src/vm.rs` pins N and the two SHA-256 sums, and downloads the kit from
+`VMKIT_URL_BASE/vmkit-<N>/kire-vmkit-<N>-<arch>.tar.gz`. `VMKIT_URL_BASE` is
+currently the releases of github.com/idumych/kire, where the kits were
+built; upstream kire would publish its own `vmkit-<N>` releases (the
+workflow does that on a tag) and change that constant.
+`KIRE_VMKIT_URL=<base>` downloads from a mirror instead (the pinned sums are
+checked either way). `KIRE_VMKIT=/path/to/dir` (a directory holding `kernel`
+and `initramfs.gz`) skips the download, for development. Unpacked kits live
+in `<store>/vmkit/<N>-<arch>/`; a lock file next to it lets only one kire
+download and install a kit at a time.
 
 Kernel: an LTS kernel (6.12.x), built-in (no modules): virtio-pci,
 virtio-mmio, virtio-blk, virtio-net, virtio-console, virtio-rng, ext4 (also
@@ -333,7 +340,32 @@ same devices.
 The QEMU process is the container's "pid" in `state.json` (so `ps`,
 `is_alive` and `stop`'s kill fallback keep working); state gains
 `"runtime":"linux-vm"`. `stop` sends `signal 15` over ctl (through
-`api.sock`), waits the timeout, then kills QEMU. The container's
+`api.sock`), waits the timeout, then kills QEMU; if the guest has sent
+`{"t":"writeback"}` (it is writing rw volumes back), it allows up to 30
+more minutes before the SIGKILL. `stop` then waits, without a time limit,
+until the supervisor has finished (it copies rw volumes into the host
+folders after QEMU exits), so a `stop` followed by `start` or `rm` never
+races the copy-back.
+
+**Locks** (advisory `flock`s, released when the holder exits, so a killed
+kire leaves none behind):
+
+- `<container>/run.lock`: held by the process that runs a Linux container
+  (foreground `kire run`/`start`, or the supervisor, which inherits it from
+  `kire start -d`) until it has saved the final state, volume copy-back
+  included. `start` refuses while it is held; `rm` refuses too (`rm -f`
+  stops the container and waits for it). Haiku containers have no run lock.
+- `<store>/images/<hex>/linux.qcow2.lock`: held while the image disk is
+  made, so two kire processes never both make it; the second waits and
+  reuses the first one's disk. The disk is never replaced once made.
+- `<store>/images/<hex>/linux.qcow2.users`: held shared by every kire
+  process using the image disk, exclusively by `kire vm prune` while it
+  deletes one, so prune skips disks in use (including by builds).
+- `<store>/tmp/<unpack|build…>/in-use.lock`: held by an unpack or build VM's
+  work directory; prune deletes only unlocked ones (and unlocked
+  `linux.qcow2.tmp-*` leftovers of interrupted unpacks).
+
+The container's
 `config.json` keeps the OCI-style `process` section (args, env, cwd,
 `user.username`) plus a `"kire.vm"` object: memory_mb, cpus, network, ports,
 tty, interactive, user, hostname. Logs: `logs/vm.log` (guest console and
@@ -386,9 +418,10 @@ the ports **before** it sends `exit`; the host should keep draining
 `stdout`/`stderr` until QEMU has exited, then use the `exit` code.
 
 **ready** is sent in every mode, right after the config block was read;
-all four ports are open by then. QEMU drops host→guest bytes written
-before the guest opened its port, so the host must not write to
-`kire.stdin` (or ctl) before `ready`. In `unpack` mode the host gets
+all four ports are open by then. Host→guest bytes written before the guest
+opened its port are held by QEMU as long as the host keeps its socket open,
+and discarded if the host closes it first; kire writes to ctl and
+`kire.stdin` only after `ready` anyway. In `unpack` mode the host gets
 `ready`, then `done` (or `error`).
 
 **unpack.** Optional `"mkfs"`: `true` always formats vda, `false` never

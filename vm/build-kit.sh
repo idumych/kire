@@ -16,7 +16,10 @@
 #   OUT            where the tarball goes (default: build); the exact source
 #                  tarballs used are copied to $OUT/sources/
 #   REPO_URL       the kire repository named in SOURCES (default: the URL of
-#                  the git remote "origin"); CI sets it to its own repository
+#                  the git remote "origin"); CI sets it to its own repository.
+#                  SOURCES embeds it, so a rebuild gives an identical tarball
+#                  only with the same REPO_URL (and toolchain, see
+#                  vm/init/rust-toolchain.toml)
 #   JOBS           parallel jobs (default: nproc)
 #
 # Needs: curl, sha256sum, tar, xz, bzip2, gzip, lz4, cpio, make, gcc, flex, bison,
@@ -224,7 +227,10 @@ fi
 # The guest init.
 if [ -n "${KIRE_INIT:-}" ]; then
     INIT=$KIRE_INIT
+    INIT_BUILT="given to vm/build-kit.sh as KIRE_INIT (toolchain not recorded)"
 else
+    # rustc as vm/init/rust-toolchain.toml selects it.
+    INIT_BUILT="built with $(cd "$VM/init" && rustc --version) for $ARCH-unknown-linux-musl"
     log "guest init (cargo, $ARCH-unknown-linux-musl)"
     if [ -n "$CROSS_COMPILE" ]; then
         tv=CARGO_TARGET_$(echo "$ARCH" | tr a-z A-Z)_UNKNOWN_LINUX_MUSL_LINKER
@@ -269,13 +275,14 @@ e2fsprogs $E2FS_V (GPL-2.0), /sbin/mke2fs in initramfs.gz
   $E2FS_URL
   sha256 $E2FS_SHA
 
-musl $MUSL_V (MIT), statically linked into busybox, mke2fs and /init
+musl $MUSL_V (MIT), statically linked into busybox and mke2fs
   $MUSL_URL
   sha256 $MUSL_SHA
 
 /init: kire's guest init, vm/init in $REPO_URL
-  (MIT, like kire), statically linked with the Rust standard library
-  and the libc crate.
+  (MIT, like kire), $INIT_BUILT;
+  statically linked with the Rust standard library, the libc crate and the
+  copy of musl (MIT) that Rust's musl target ships.
 EOF
 TARBALL=$OUT/kire-vmkit-$N-$ARCH.tar.gz
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \

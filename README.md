@@ -81,11 +81,19 @@ machine, started with QEMU.
   linux image you can `run`, `save` and `push`. `COPY`/`ADD` take `--chown`
   and `--chmod`; other options such as `--from` are refused.
 
-**Needs:** `qemu` and `qemu-img` from HaikuPorts (`pkgman install qemu`).
+**Needs:** QEMU from HaikuPorts (`pkgman install qemu`); kire writes its
+qcow2 disks itself, so `qemu-img` is not used.
 kire uses **NVMM** acceleration on Renku kernels hrev60072+4328 or newer
 (older ones crash when an NVMM guest exits; fixed by RenkuOS/Source#1684),
 and falls back to QEMU's slower software emulation (TCG) otherwise.
 `KIRE_VM_ACCEL=nvmm|tcg` overrides. `kire info` shows what it picked.
+
+**The VM kit** is downloaded on first use (or with `kire vm fetch`) from the
+`vmkit-N` release pinned in `src/vm.rs` (`VMKIT_URL_BASE`, currently the
+releases of github.com/idumych/kire, where it was built; upstream kire
+would publish its own `vmkit-N` and change that constant), and checked
+against pinned SHA-256 sums. `KIRE_VMKIT_URL=<base URL>` downloads from a
+mirror instead; `KIRE_VMKIT=<dir>` uses a local `kernel` + `initramfs.gz`.
 
 **Status:** work in progress. Tested end to end on Renku x86_64
 (hrev60072+4685, in a VM, under both NVMM and TCG; `tests/linux-vm.sh`, 73
@@ -392,9 +400,10 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 
 * **Linux images run in a VM, not natively.** Linux ELF binaries and Linux
   syscalls are not emulated: each Linux container is its own QEMU VM (see
-  "Linux images"), for images of the host's architecture only. Images of
-  other platforms are refused unless `--allow-foreign` is passed (and then
-  the exec fails).
+  "Linux images"). Only Linux images of the host's architecture run; a
+  Linux image of another architecture is always refused. Images that are
+  neither Haiku nor Linux are refused unless `--allow-foreign` is passed
+  (and then the exec fails).
 * **Linux images: no `export`.** Their files live on a VM disk, not on BFS;
   `kire export` refuses them (use `kire save`). `-v` volumes are copied in at
   start and back at exit, not shared live; a running Linux container does
@@ -428,7 +437,11 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
   less battle-tested than `pull`.
 * Registry credentials are stored inline in a Docker-compatible `auths` file;
   external `credsStore`/credential helper configurations are not read.
-* The store has no cross-process lock; concurrent mutating commands can race.
+* The store has no global lock. Linux containers and image disks are
+  locked (a container can't be started or removed while another kire runs
+  it or copies its volumes back; an image disk is made once, and
+  `kire vm prune` skips disks in use), but other concurrent mutating
+  commands, and anything on Haiku containers, can race.
 
 ## Store location
 

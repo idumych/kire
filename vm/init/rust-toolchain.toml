@@ -1,5 +1,9 @@
-# Pinned so a vmkit-<N> release can be rebuilt byte for byte (the init is
-# built with cargo --locked by vm/build-kit.sh).
+# Pinned so that rebuilding a vmkit-<N> from its tag uses the same compiler
+# (vm/build-kit.sh builds the init with cargo --locked and names this
+# version in SOURCES). The aim is a reproducible init, not a promise: the
+# kit tarball is identical only when the rest matches too (same sources,
+# build host toolchain for the kernel/busybox/mke2fs, and REPO_URL, which
+# SOURCES embeds).
 [toolchain]
 channel = "1.101.0"
 profile = "minimal"
