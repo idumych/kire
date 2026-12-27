@@ -724,8 +724,7 @@ impl LinuxBuild {
         }
         self.steps += 1;
         let tar = self.work.join(format!("copy{}.tar", self.steps));
-        let index = self.index()?.clone();
-        copy_layer(&index, sources, dest, &options, &tar)?;
+        copy_layer(self.index()?, sources, dest, &options, &tar)?;
         self.add_layer(store, &tar)
     }
 
