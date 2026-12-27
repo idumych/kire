@@ -65,7 +65,7 @@ check_fail() {
 }
 
 cleanup() {
-	for c in kt-detach kt-web kt-exec; do "$K" rm -f "$c" >/dev/null 2>&1; done
+	for c in kt-detach kt-web kt-m1 kt-m2; do "$K" rm -f "$c" >/dev/null 2>&1; done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -154,6 +154,14 @@ if want detach; then
 	else
 		ko detach.run "kire run -d failed"
 	fi
+fi
+
+# --- two VMs at once, rm -f of a running one
+if want multi; then
+	for c in kt-m1 kt-m2; do "$K" rm -f $c >/dev/null 2>&1; kire run -d --name $c "$ALPINE" sleep 600 >"$LOG" 2>&1; done
+	check multi.exec-both "m1 m2" sh -c "(timeout $TO $K exec kt-m1 echo m1; timeout $TO $K exec kt-m2 echo m2) | tr '\\n' ' '"
+	check_rc multi.rm-force-running 0 kire rm -f kt-m1 kt-m2
+	check multi.gone "" sh -c "$K ps -a | awk 'NR>1 {print \$NF}' | grep -E -x 'kt-m1|kt-m2'"
 fi
 
 # --- networking (alpine's busybox has nc but no httpd)
