@@ -1,0 +1,246 @@
+# Running Linux images in kire: design
+
+Status: working design for the `linux-vm` branch of idumych/kire. It fixes
+the interfaces between the parts so they can be written in parallel.
+
+## Goal
+
+`kire run alpine:latest echo hi` works on Renku OS (x86_64 first, arm64
+later): Linux images are pulled, built, run, exec'd into, stopped, logged and
+pushed with the same commands as Haiku images. Haiku images keep running
+exactly as today (chroot + team jail); nothing about them changes.
+
+## Approach
+
+Each Linux container runs in its own small Linux virtual machine, started by
+kire with QEMU (`qemu-system-x86_64` / `qemu-system-aarch64`, HaikuPorts
+qemu 8.2.2, `-accel nvmm` when `/dev/misc/nvmm` works, else `-accel tcg` with
+a warning). Like podman on macOS, but one VM per container, no daemon.
+
+Linux layers are **never unpacked on the host**: BFS can't hold device nodes,
+Linux xattrs/capabilities or OCI whiteout semantics faithfully. The guest
+unpacks them into ext4 itself.
+
+## Pieces and owners
+
+| Piece | Where | Owner |
+|---|---|---|
+| VM kit: Linux kernel, static busybox, static `mke2fs`, initramfs, CI that builds and releases it | `vm/` (kernel config, build scripts), `.github/workflows/vm.yml` | agent **kit** |
+| Guest init (PID 1 in the VM): modes, protocol, mounts, network, users, signals, exec | `vm/init/` (Rust, std only + libc, static musl) | agent **init** |
+| Host runtime: fetch kit, disks, QEMU command line, stdio relay, lifecycle (create/start/run/supervise/stop/rm/logs/ps/inspect/exec host side), ports, `--network none` | `src/vm.rs`, `src/vmrun.rs`, hooks in `container.rs`, `commands.rs`, `main.rs`, `registry.rs` | agent **host** |
+| Volumes (`-v`) for Linux containers, `kire build` with a Linux `FROM`, push of built Linux images | `src/vmvol.rs`, `build.rs` | agent **build** |
+| Renku test VM, building kire there, end-to-end tests, README section | `tests/linux-vm.sh`, README | agent **test** |
+
+## The VM kit (contract between kit, init, host)
+
+Released as GitHub release assets on idumych/kire, tag `vmkit-<N>` (N an
+integer, starting at 1):
+
+    kire-vmkit-<N>-x86_64.tar.gz   kire-vmkit-<N>-aarch64.tar.gz
+
+Each tarball contains:
+
+    kernel          bzImage (x86_64) or Image (aarch64)
+    initramfs.gz    newc cpio, gzip: /init (the guest init), /bin/busybox,
+                    /sbin/mke2fs, busybox symlinks it needs
+    VERSION         the integer N
+    SOURCES         Linux, busybox and e2fsprogs versions and source URLs (GPL)
+
+`src/vm.rs` pins N and the two SHA-256 sums. `KIRE_VMKIT=/path/to/dir`
+(a directory holding `kernel` and `initramfs.gz`) overrides the download, for
+development. Unpacked kits live in `<store>/vmkit/<N>-<arch>/`.
+
+Kernel: an LTS kernel (6.12.x), built-in (no modules): virtio-pci,
+virtio-mmio, virtio-blk, virtio-net, virtio-console, virtio-rng, ext4 (also
+serves ext2), overlayfs, tmpfs, devtmpfs (+automount), devpts, proc, sysfs,
+cgroup2, unix sockets, IPv4, IPv6, netfilter not needed, 8250 serial,
+x86 ACPI poweroff / arm64 PSCI, `CONFIG_PANIC_TIMEOUT=-1`. Boots in well under
+a second under KVM.
+
+## Disks
+
+All disks are virtio-blk, attached in this order, so guest names are fixed:
+
+| Guest | Host file | Mode |
+|---|---|---|
+| `/dev/vda` | the disk being worked on (see modes) | rw |
+| `/dev/vdb` | config block (raw) | ro |
+| `/dev/vdc`… | layer blobs (unpack mode) or volume tars (run/build modes), in the order the config lists them | ro or rw |
+
+Host formats: image and container disks are **qcow2** (BFS has no sparse
+files; qcow2 grows as needed). Layer blobs are attached as `format=raw`
+straight from `<store>/blobs/sha256/<hex>` (gzip or plain tar).
+All `-drive` options include `file.locking=off`.
+
+**Config block** (`/dev/vdb`, raw file): bytes 0..8 = ASCII `KIRECFG1`,
+bytes 8..12 = little-endian u32 length L, then L bytes of UTF-8 JSON, padded
+with zeros to a multiple of 512.
+
+## Modes (config JSON `"mode"`)
+
+### `unpack` — build an image disk
+
+Host creates an empty qcow2 (`qemu-img create -f qcow2 <f> 64G`) as vda, and
+attaches the image's layer blobs as vdc… in order.
+
+```json
+{"mode":"unpack","layers":[{"dev":"vdc","media_type":"application/vnd.oci.image.layer.v1.tar+gzip"}]}
+```
+
+Init: `mke2fs -t ext4 -q -E lazy_itable_init=1 /dev/vda`, mount it, apply each
+layer in order (gunzip if gzip; OCI whiteouts `.wh.<name>` delete, `.wh..wh..opq`
+clears the directory; ownership, modes, xattrs, device nodes, hard links kept),
+sync, unmount, write the result, power off.
+
+Host keeps the result as `<store>/images/<manifest-hex>/linux.qcow2`,
+read-only from then on. Built once per image, reused by all its containers.
+
+### `run` — a container
+
+vda = `<store>/containers/<id>/disk.qcow2`, created with
+`qemu-img create -f qcow2 -b <image linux.qcow2> -F qcow2 disk.qcow2`. The
+container's changes persist across stop/start and vanish with `rm`.
+
+```json
+{"mode":"run",
+ "argv":["/bin/sh","-c","echo hi"],
+ "env":[["PATH","/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]],
+ "cwd":"/",
+ "user":"",               // OCI user string: "", "1000", "1000:1000", "nginx", "nginx:www"; init resolves names in the container's /etc/passwd and /etc/group
+ "hostname":"3f2a9c1b0d4e",
+ "tty":false, "stdin":false, "rows":24, "cols":80,
+ "network":"user",        // "user" or "none"
+ "dns":["10.0.2.3"],
+ "volumes":[{"dev":"vdc","target":"/work","readonly":true}],
+ "keep_running":false}    // true: init stays up after the command exits only if exec sessions are open (unused in v1)
+```
+
+Init: mount vda as `/newroot` (ext4), mount proc, sysfs, devtmpfs,
+devpts (`newinstance,ptmxmode=0666`), `/dev/shm` tmpfs, cgroup2 into it; set
+hostname; if network is `user`: bring up `lo`, `eth0` 10.0.2.15/24, default
+route 10.0.2.2, write `/etc/resolv.conf` from `dns` and `/etc/hosts` with the
+hostname unless the image's files are bind-mount-style read-only; mount
+volumes (below); chroot; resolve user; spawn the command (stdio below);
+forward signals; reap; when the command exits: report the exit code, sync,
+unmount, power off.
+
+### `build` — one `RUN` step of `kire build`
+
+vda = a fresh qcow2 whose backing file is the current build image disk (so the
+step sees the full image). vdc = an empty raw file (host creates it, size given
+in config) that receives the layer.
+
+```json
+{"mode":"build", "...all run keys...", "layer_dev":"vdc", "layer_max":1073741824}
+```
+
+Init mounts vda read-only as the lower dir of an overlay (`upper`/`work` on a
+fresh ext4 made with mke2fs on a second blank qcow2 `vdd`, see `"scratch_dev"`),
+runs the command like `run` mode, then writes the upper dir as an **uncompressed
+OCI layer tar** (overlay whiteouts → `.wh.` files, opaque dirs →
+`.wh..wh..opq`) to `layer_dev`, preceded by an 8-byte little-endian length.
+Host reads it, gzips it, computes digests, and applies it to make the next
+build disk (unpack mode, incremental: vda backing = previous disk, one layer).
+
+## Channels (virtio-serial)
+
+One `virtio-serial-pci` (`-device virtio-serial-device` on aarch64 virt with
+mmio, or pci there too) with named ports. Each port is a QEMU
+`-chardev socket,path=<sock>,server=on,wait=off` that kire connects to
+(unix sockets in `<store>/run/<id>/`; paths stay short, under 100 bytes).
+
+| Port name | Direction | Content |
+|---|---|---|
+| `kire.ctl` | both | line-delimited JSON messages, below |
+| `kire.stdout` | guest→host | the command's stdout bytes (or the pty when `tty`) |
+| `kire.stderr` | guest→host | the command's stderr (unused when `tty`) |
+| `kire.stdin` | host→guest | stdin bytes; EOF is sent as a ctl message (sockets can't half-close through virtio-serial reliably) |
+
+Kernel console: `console=hvc0` on a separate `virtconsole` port routed to
+`<store>/containers/<id>/logs/vm.log` (debug), plus `KIRE_VM_DEBUG=1` adds a
+serial console to stderr.
+
+**ctl messages** (one JSON object per line):
+
+guest→host:
+
+    {"t":"ready"}                         init is up, before starting the command
+    {"t":"started","pid":123}
+    {"t":"exit","code":0}                 the command ended; code = exit status, or 128+signal
+    {"t":"error","msg":"..."}             init could not start the command (host reports exit 127 for "not found", 126 otherwise, kind given in "kind":"notfound"|"other")
+    {"t":"exec_started","id":"e1","pid":130}
+    {"t":"exec_exit","id":"e1","code":0}
+    {"t":"done"}                          unpack/build finished successfully
+    {"t":"log","msg":"..."}               init diagnostics → vm.log
+
+host→guest:
+
+    {"t":"stdin_eof"}
+    {"t":"signal","sig":15}               to the command's process group
+    {"t":"resize","rows":40,"cols":120}
+    {"t":"exec","id":"e1","argv":[...],"env":[...],"cwd":"/","user":"","tty":false}
+    {"t":"exec_stdin","id":"e1","data":"<base64>"}  / {"t":"exec_stdin_eof","id":"e1"}
+    {"t":"exec_signal","id":"e1","sig":15}
+
+Exec output comes back as `{"t":"exec_out","id":"e1","fd":1|2,"data":"<base64>"}`
+on ctl (exec is low-volume; the main command gets the dedicated ports).
+
+Exit: after `exit`, init syncs, unmounts, and powers off (`reboot(RB_POWER_OFF)`);
+QEMU runs with `-no-reboot` and exits. The host takes the exit code from
+the `exit` message; if QEMU dies without one, exit code 125 and the error
+"VM exited without a result" (with the tail of vm.log in the supervisor log).
+
+## Host QEMU command (x86_64)
+
+    qemu-system-x86_64 -nodefaults -no-user-config -nographic -no-reboot
+      -accel nvmm|tcg -cpu max (host is not available under nvmm: use max)
+      -M q35 (try microvm later) -m 512M (option --memory) -smp 2 (--cpus)
+      -kernel kernel -initrd initramfs.gz
+      -append "console=hvc0 quiet panic=-1 rdinit=/init"
+      -drive if=none,id=vda,file=disk.qcow2,format=qcow2,file.locking=off -device virtio-blk-pci,drive=vda
+      -drive if=none,id=vdb,file=config.raw,format=raw,readonly=on,file.locking=off -device virtio-blk-pci,drive=vdb
+      ... vdc…
+      -device virtio-serial-pci
+      -chardev socket,id=ctl,path=…/ctl.sock,server=on,wait=off  -device virtserialport,chardev=ctl,name=kire.ctl
+      (same for stdout, stderr, stdin)
+      -chardev file,id=con,path=…/vm.log -device virtconsole,chardev=con
+      -netdev user,id=n0[,hostfwd=tcp::HOST-:CONT…] -device virtio-net-pci,netdev=n0   (absent for --network none)
+      -device virtio-rng-pci
+
+aarch64: `qemu-system-aarch64 -M virt -cpu max -accel tcg` (no NVMM on arm64),
+same devices.
+
+The QEMU process is the container's "pid" in `state.json` (so `ps`,
+`is_alive` and `stop`'s kill fallback keep working); state gains
+`"runtime":"linux-vm"`. `stop` sends `signal 15` over ctl, waits the timeout,
+then kills QEMU.
+
+## CLI changes
+
+- `run`/`create` accept Linux images; new options `--memory`, `--cpus`,
+  `-p HOST:CONTAINER[/tcp]` (Linux only; error on Haiku images),
+  `--network user|none`.
+- `kire info` shows the VM kit version, accelerator (nvmm/tcg) and QEMU path.
+- `kire vm fetch` downloads and verifies the kit; `kire vm prune` deletes
+  cached image disks.
+- The pull warning "can't run on Haiku" goes away for `linux/amd64` (and
+  `linux/arm64` on arm64 hosts); other platforms still warn.
+- Default platform when pulling a multi-arch image stays haiku first, then
+  linux/<host arch>.
+
+## Limits (documented, not bugs)
+
+- `-v` is copy-in/copy-out, not live: the host folder is packed into a tar
+  disk at start; for read-write volumes the guest packs it back at exit and
+  kire syncs it into the host folder (creating, overwriting, deleting).
+- One VM per container: about 1 s to start with NVMM, much slower under TCG.
+- No GPU, no `--privileged`, no host networking; UDP port publishing only if
+  QEMU's slirp supports it (`hostfwd=udp:`).
+
+## Conventions
+
+- Commits: author "Ian <idumych@gmail.com>", trailer
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Match kire's style: anyhow, small free functions, no new crates unless
+  unavoidable (ask first). The guest init uses std + libc only.
+- `cargo fmt`, `cargo clippy` clean where the existing code is.
