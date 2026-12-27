@@ -230,11 +230,18 @@ impl PathIndex {
     }
 }
 
+/// Largest file `read_file_from_layers` reads (an /etc/passwd or group).
+const MAX_READ_FILE: u64 = 16 << 20;
+
 /// The latest contents of `rel` (e.g. etc/passwd) across `layers`, honouring
 /// whiteouts. Reads only that one file's data.
 pub fn read_file_from_layers(layers: &[PathBuf], rel: &Path) -> Result<Option<Vec<u8>>> {
     let mut found = None;
     for layer in layers {
+        // A whiteout or opaque marker hides only lower layers, wherever it
+        // comes in this layer's tar; this layer's own entry wins.
+        let mut hidden = false;
+        let mut own = None;
         let mut archive = Archive::new(open_layer(layer)?);
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -244,20 +251,32 @@ pub fn read_file_from_layers(layers: &[PathBuf], rel: &Path) -> Result<Option<Ve
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             let parent = path.parent().unwrap_or(Path::new(""));
             if name == ".wh..wh..opq" && rel.starts_with(parent) {
-                found = None;
-            } else if let Some(hidden) = name.strip_prefix(".wh.") {
-                if rel.starts_with(parent.join(hidden)) {
-                    found = None;
+                hidden = true;
+            } else if let Some(whiteout) = name.strip_prefix(".wh.") {
+                if rel.starts_with(parent.join(whiteout)) {
+                    hidden = true;
                 }
             } else if path == rel {
                 if entry.header().entry_type().is_file() {
+                    let size = entry.header().size()?;
+                    if size > MAX_READ_FILE {
+                        bail!(
+                            "/{} in the image is too large ({size} bytes)",
+                            rel.display()
+                        );
+                    }
                     let mut data = Vec::new();
                     entry.read_to_end(&mut data)?;
-                    found = Some(data);
+                    own = Some(Some(data));
                 } else {
-                    found = None;
+                    own = Some(None);
                 }
             }
+        }
+        match own {
+            Some(own) => found = own,
+            None if hidden => found = None,
+            None => {}
         }
     }
     Ok(found)
@@ -307,6 +326,28 @@ pub fn resolve_chown(value: &str, layers: &[PathBuf]) -> Result<(u64, u64)> {
         },
     };
     Ok((uid, gid))
+}
+
+/// COPY/ADD `--chown=`/`--chmod=` (already ARG/ENV-expanded). Any other
+/// option (--from, --link, --parents...) is refused: copying from the
+/// context instead would silently give a different image.
+pub fn copy_options(flags: &[String], layers: &[PathBuf]) -> Result<CopyOptions> {
+    let mut options = CopyOptions::default();
+    for flag in flags {
+        if let Some(value) = flag.strip_prefix("--chown=") {
+            options.chown = Some(resolve_chown(value, layers)?);
+        } else if let Some(value) = flag.strip_prefix("--chmod=") {
+            options.chmod = Some(
+                u32::from_str_radix(value, 8)
+                    .ok()
+                    .filter(|mode| *mode <= 0o7777)
+                    .with_context(|| format!("--chmod must be octal: {value}"))?,
+            );
+        } else {
+            bail!("COPY option {flag} is not supported for Linux images");
+        }
+    }
+    Ok(options)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -371,8 +412,13 @@ impl CopyLayer<'_> {
             return;
         }
         let (uid, gid) = self.options.chown.unwrap_or((0, 0));
+        // --chmod applies to copied directories too, not to new parents.
         let mode = meta
-            .map(|m| m.permissions().mode() & 0o7777)
+            .map(|m| {
+                self.options
+                    .chmod
+                    .unwrap_or(m.permissions().mode() & 0o7777)
+            })
             .unwrap_or(0o755);
         let mtime = meta
             .map(|m| m.mtime().max(0) as u64)
@@ -582,12 +628,123 @@ pub fn copy_layer(
     layer.write(out)
 }
 
-/// Read the layer the guest wrote to the build step's output disk (u64 LE
-/// length, then an uncompressed tar) into `out`. Returns the number of tar
-/// entries (0: the step changed nothing).
+/// The guest-visible bytes of a qcow2 disk that has no backing file and
+/// no compressed or encrypted clusters (a build step's output disk, made
+/// by `create_qcow2` and written by QEMU).
+pub struct Qcow2Reader {
+    file: File,
+    cluster_bits: u32,
+    l1: Vec<u64>,
+    size: u64,
+    pos: u64,
+}
+
+const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+
+impl Qcow2Reader {
+    pub fn open(mut file: File) -> Result<Self> {
+        let mut header = [0u8; 80];
+        file.read_exact(&mut header).context("not a qcow2 disk")?;
+        let be32 = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap());
+        let be64 = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().unwrap());
+        let version = be32(4);
+        if &header[..4] != b"QFI\xfb" || !(2..=3).contains(&version) {
+            bail!("not a qcow2 disk");
+        }
+        let (cluster_bits, size, l1_size, l1_offset) = (be32(20), be64(24), be32(36), be64(40));
+        if be64(8) != 0 || be32(32) != 0 || !(9..=21).contains(&cluster_bits) {
+            bail!("unsupported qcow2 disk (backing file, encryption or cluster size)");
+        }
+        // v3: corrupt, external data file, extended L2 entries.
+        if version == 3 && be64(72) & 0b10110 != 0 {
+            bail!(
+                "unsupported qcow2 disk (incompatible features {:#x})",
+                be64(72)
+            );
+        }
+        if l1_size > 1 << 22 || u128::from(l1_size) << (2 * cluster_bits - 3) < size.into() {
+            bail!("qcow2 L1 table does not fit the disk size");
+        }
+        let mut raw = vec![0u8; l1_size as usize * 8];
+        file.seek(SeekFrom::Start(l1_offset))?;
+        file.read_exact(&mut raw)
+            .context("reading the qcow2 L1 table")?;
+        let l1 = raw
+            .chunks(8)
+            .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+            .collect();
+        Ok(Self {
+            file,
+            cluster_bits,
+            l1,
+            size,
+            pos: 0,
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Host offset of the cluster holding `pos`; None reads as zeros.
+    fn host_cluster(&mut self, pos: u64) -> io::Result<Option<u64>> {
+        let bits = self.cluster_bits;
+        let l2_bits = bits - 3;
+        let l2_table = self.l1[(pos >> (bits + l2_bits)) as usize] & QCOW2_OFFSET_MASK;
+        if l2_table == 0 {
+            return Ok(None);
+        }
+        let index = (pos >> bits) & ((1 << l2_bits) - 1);
+        let mut entry = [0u8; 8];
+        self.file.seek(SeekFrom::Start(l2_table + index * 8))?;
+        self.file.read_exact(&mut entry)?;
+        let entry = u64::from_be_bytes(entry);
+        if entry & (1 << 62) != 0 {
+            return Err(io::Error::other("compressed qcow2 cluster"));
+        }
+        let host = entry & QCOW2_OFFSET_MASK;
+        Ok((host != 0 && entry & 1 == 0).then_some(host))
+    }
+}
+
+impl Read for Qcow2Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let cluster = 1u64 << self.cluster_bits;
+        let within = self.pos & (cluster - 1);
+        let n = (buf.len() as u64)
+            .min(cluster - within)
+            .min(self.size - self.pos) as usize;
+        match self.host_cluster(self.pos)? {
+            Some(host) => {
+                self.file.seek(SeekFrom::Start(host + within))?;
+                self.file.read_exact(&mut buf[..n])?;
+            }
+            None => buf[..n].fill(0),
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Read the layer the guest wrote to the build step's output disk (qcow2,
+/// or raw: u64 LE length, then an uncompressed tar) into `out`. Returns the
+/// number of tar entries (0: the step changed nothing).
 pub fn read_layer_output(disk: &Path, out: &Path) -> Result<usize> {
     let mut file = File::open(disk).with_context(|| format!("opening {}", disk.display()))?;
-    let total = file.metadata()?.len();
+    let mut magic = [0u8; 4];
+    let qcow2 = file.read(&mut magic)? == 4 && &magic == b"QFI\xfb";
+    file.seek(SeekFrom::Start(0))?;
+    let (mut file, total): (Box<dyn Read>, u64) = if qcow2 {
+        let reader = Qcow2Reader::open(file)?;
+        let total = reader.size();
+        (Box::new(BufReader::with_capacity(1 << 20, reader)), total)
+    } else {
+        let total = file.metadata()?.len();
+        (Box::new(file), total)
+    };
     let mut len = [0u8; 8];
     file.read_exact(&mut len)
         .context("build step wrote no layer")?;
@@ -613,11 +770,19 @@ pub fn read_layer_output(disk: &Path, out: &Path) -> Result<usize> {
 }
 
 /// Largest layer one RUN step may write (KIRE_BUILD_LAYER_MAX, bytes or
-/// with a K/M/G suffix). The output disk is this big plus 8 bytes.
+/// with a K/M/G suffix). The output disk is a qcow2 of this size plus 8
+/// bytes: it only takes the space the layer does.
 fn layer_max() -> Result<u64> {
-    let Ok(value) = std::env::var("KIRE_BUILD_LAYER_MAX") else {
-        return Ok(1 << 30);
-    };
+    match std::env::var("KIRE_BUILD_LAYER_MAX") {
+        Ok(value) => parse_layer_max(&value),
+        Err(_) => Ok(1 << 30),
+    }
+}
+
+/// A RUN step's layer cannot be larger than its scratch disk.
+const MAX_LAYER_MAX: u64 = crate::vm::IMAGE_DISK_SIZE;
+
+fn parse_layer_max(value: &str) -> Result<u64> {
     let value = value.trim();
     let (digits, shift) = match value.chars().last() {
         Some('k' | 'K') => (&value[..value.len() - 1], 10),
@@ -628,7 +793,9 @@ fn layer_max() -> Result<u64> {
     let n: u64 = digits
         .parse()
         .with_context(|| format!("invalid KIRE_BUILD_LAYER_MAX: {value}"))?;
-    Ok(n << shift)
+    n.checked_mul(1 << shift)
+        .filter(|&n| n <= MAX_LAYER_MAX)
+        .with_context(|| format!("KIRE_BUILD_LAYER_MAX is too large: {value}"))
 }
 
 /// A layer a build step produced.
@@ -715,19 +882,7 @@ impl LinuxBuild {
         dest: &str,
         flags: &[String],
     ) -> Result<NewLayer> {
-        let mut options = CopyOptions::default();
-        for flag in flags {
-            if let Some(value) = flag.strip_prefix("--chown=") {
-                options.chown = Some(resolve_chown(value, &self.layer_paths())?);
-            } else if let Some(value) = flag.strip_prefix("--chmod=") {
-                options.chmod = Some(
-                    u32::from_str_radix(value, 8)
-                        .with_context(|| format!("--chmod must be octal: {value}"))?,
-                );
-            } else {
-                eprintln!("kire: ignoring COPY option {flag}");
-            }
-        }
+        let options = copy_options(flags, &self.layer_paths())?;
         self.steps += 1;
         let tar = self.work.join(format!("copy{}.tar", self.steps));
         copy_layer(self.index()?, sources, dest, &options, &tar)?;
@@ -774,13 +929,13 @@ impl LinuxBuild {
         let step = self.steps;
         let top = self.work.join(format!("run{step}.qcow2"));
         let scratch = self.work.join(format!("run{step}-scratch.qcow2"));
-        let output = self.work.join(format!("run{step}-layer.raw"));
+        let output = self.work.join(format!("run{step}-layer.qcow2"));
         let max = layer_max()?;
         launcher::create_qcow2(&top, Some(&disk))?;
         launcher::create_qcow2(&scratch, None)?;
-        File::create(&output)
-            .and_then(|file| file.set_len(max + 8))
-            .with_context(|| format!("creating {}", output.display()))?;
+        // qcow2, not raw: Haiku's BFS has no sparse files, and the layer
+        // is usually far smaller than the limit.
+        crate::vm::create_qcow2(&output, max + 8, None)?;
         let config = step_config(argv, env, cwd, user, max);
         let code =
             launcher::run_build_step(store, &self.base.config, &config, &top, &output, &scratch);
@@ -831,9 +986,7 @@ pub fn step_config(
     })
 }
 
-/// HOOK(host): the VM launcher (src/vm.rs, src/vmrun.rs on linux-vm-host).
-/// Until both branches are merged these stubs refuse; after the merge the
-/// bodies become the calls in the comments.
+/// The VM side of a Linux build (src/vm.rs, src/vmrun.rs).
 mod launcher {
     use super::*;
     use crate::vm::Drive;
@@ -857,7 +1010,7 @@ mod launcher {
         crate::vm::create_qcow2(path, crate::vm::IMAGE_DISK_SIZE, backing)
     }
 
-    /// vda = `top`, vdc = `output` (raw), vdd = `scratch`; returns the exit code.
+    /// vda = `top`, vdc = `output`, vdd = `scratch` (all qcow2); returns the exit code.
     pub fn run_build_step(
         store: &Store,
         image: &ImageConfig,
@@ -877,7 +1030,7 @@ mod launcher {
             arch,
             config,
             drive(top, "qcow2"),
-            vec![drive(output, "raw"), drive(scratch, "qcow2")],
+            vec![drive(output, "qcow2"), drive(scratch, "qcow2")],
         )
     }
 }
@@ -886,13 +1039,29 @@ mod launcher {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
+    /// A temporary directory, removed when dropped (also when a test fails).
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "kire-vmbuild-{name}-{}",
             crate::util::random_hex(6)
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     fn tar_of(entries: &[(&str, EntryType, u32, u64, &str)]) -> Vec<u8> {
@@ -1035,7 +1204,6 @@ mod tests {
         let tool = &entries["usr/local/bin/tool"];
         assert_eq!((tool.0, tool.1, tool.2), (EntryType::Regular, 0o755, 0));
         assert_eq!(tool.3, b"#!/bin/sh\necho tool\n");
-        fs::remove_dir_all(&ctx).ok();
     }
 
     #[test]
@@ -1069,7 +1237,6 @@ mod tests {
         assert_eq!(entries["opt"].1, 0o755);
         assert_eq!(entries["opt/app/conf"].0, EntryType::Directory);
         assert!(entries.contains_key("opt/app/conf/a.conf"));
-        fs::remove_dir_all(&ctx).ok();
     }
 
     #[test]
@@ -1102,11 +1269,15 @@ mod tests {
         );
         assert_eq!(entries["usr/lib"].2, 0, "existing dir keeps its owner");
         assert_eq!(entries["usr/lib/app"].2, 1000);
+        assert_eq!(entries["usr/lib"].1, 0o755, "existing dir keeps its mode");
+        assert_eq!(
+            entries["usr/lib/app/sub"].1, 0o600,
+            "--chmod applies to copied dirs"
+        );
         assert_eq!(entries["usr/lib/app/sub/f"].1, 0o600);
         assert_eq!(entries["usr/lib/app/sub/f"].2, 1000);
         assert_eq!(entries["usr/lib/app/ln"].0, EntryType::Symlink);
         assert_eq!(entries["usr/lib/app/ln"].3, b"sub/f");
-        fs::remove_dir_all(&ctx).ok();
     }
 
     #[test]
@@ -1121,7 +1292,6 @@ mod tests {
         copy_layer(&index, &sources, "/etc", &CopyOptions::default(), &out).unwrap();
         let entries = layer_entries(&out);
         assert!(entries.contains_key("etc/a") && entries.contains_key("etc/b"));
-        fs::remove_dir_all(&ctx).ok();
     }
 
     #[test]
@@ -1165,7 +1335,6 @@ mod tests {
         assert_eq!(resolve_chown("nginx:www", &layers).unwrap(), (101, 82));
         assert_eq!(resolve_chown("5:6", &layers).unwrap(), (5, 6));
         assert!(resolve_chown("nobody", &layers).is_err());
-        fs::remove_dir_all(&ctx).ok();
     }
 
     #[test]
@@ -1198,6 +1367,123 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 100]);
         fs::write(&disk, &bytes).unwrap();
         assert!(read_layer_output(&disk, &out).is_err());
-        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An opaque marker or whiteout hides lower layers only, even when it
+    /// comes after the layer's own copy of the file.
+    #[test]
+    fn whiteouts_do_not_hide_their_own_layer() {
+        let ctx = temp_dir("opq");
+        let l1 = ctx.join("l1.tar");
+        let l2 = ctx.join("l2.tar");
+        let l3 = ctx.join("l3.tar");
+        let passwd = |text: &str| ("etc/passwd", EntryType::Regular, 0o644, 0, text.to_string());
+        let write = |path: &Path, entries: Vec<(&str, EntryType, u32, u64, String)>| {
+            let entries: Vec<(&str, EntryType, u32, u64, &str)> = entries
+                .iter()
+                .map(|(p, k, m, o, d)| (*p, *k, *m, *o, d.as_str()))
+                .collect();
+            fs::write(path, tar_of(&entries)).unwrap();
+        };
+        write(&l1, vec![passwd("root:x:0:0::/root:/bin/sh\n")]);
+        write(
+            &l2,
+            vec![
+                passwd("app:x:1000:1000::/home/app:/bin/sh\n"),
+                (
+                    "etc/.wh..wh..opq",
+                    EntryType::Regular,
+                    0o644,
+                    0,
+                    String::new(),
+                ),
+            ],
+        );
+        let layers = vec![l1.clone(), l2.clone()];
+        assert_eq!(resolve_chown("app", &layers).unwrap(), (1000, 1000));
+        assert!(resolve_chown("root", &layers).is_err());
+        write(
+            &l3,
+            vec![(
+                "etc/.wh.passwd",
+                EntryType::Regular,
+                0o644,
+                0,
+                String::new(),
+            )],
+        );
+        let layers = vec![l1, l2, l3];
+        assert_eq!(
+            read_file_from_layers(&layers, Path::new("etc/passwd")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn copy_options_refuse_unknown_flags() {
+        let options = copy_options(&["--chmod=750".into(), "--chown=5:6".into()], &[]).unwrap();
+        assert_eq!((options.chown, options.chmod), (Some((5, 6)), Some(0o750)));
+        for bad in ["--from=builder", "--link", "--chmod=u+x", "--chmod=17777"] {
+            assert!(copy_options(&[bad.into()], &[]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn layer_max_values() {
+        assert_eq!(parse_layer_max("512M").unwrap(), 512 << 20);
+        assert_eq!(parse_layer_max(" 2g ").unwrap(), 2 << 30);
+        assert_eq!(parse_layer_max("4096").unwrap(), 4096);
+        assert!(parse_layer_max("x").is_err());
+        assert!(parse_layer_max("17179869184G").is_err(), "overflows");
+        assert!(
+            parse_layer_max("65G").is_err(),
+            "larger than the scratch disk"
+        );
+    }
+
+    /// Put `data` at offset 0 of a qcow2 made by `create_qcow2`, the way
+    /// QEMU would: an L2 table and data clusters appended to the file.
+    fn qcow2_write(path: &Path, data: &[u8]) {
+        const CLUSTER: u64 = 1 << 16;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut end = file.seek(SeekFrom::End(0)).unwrap().div_ceil(CLUSTER) * CLUSTER;
+        let l2 = end;
+        end += CLUSTER;
+        file.set_len(end).unwrap();
+        file.seek(SeekFrom::Start(3 * CLUSTER)).unwrap();
+        file.write_all(&(l2 | 1 << 63).to_be_bytes()).unwrap();
+        for (i, chunk) in data.chunks(CLUSTER as usize).enumerate() {
+            let host = end;
+            end += CLUSTER;
+            file.seek(SeekFrom::Start(host)).unwrap();
+            file.write_all(chunk).unwrap();
+            file.set_len(end).unwrap();
+            file.seek(SeekFrom::Start(l2 + i as u64 * 8)).unwrap();
+            file.write_all(&(host | 1 << 63).to_be_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_layer_output_from_qcow2() {
+        let dir = temp_dir("qcow2");
+        let tar = tar_of(&[("big", EntryType::Regular, 0o644, 0, &"x".repeat(200_000))]);
+        let mut bytes = (tar.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&tar);
+        let disk = dir.join("out.qcow2");
+        crate::vm::create_qcow2(&disk, (1 << 30) + 8, None).unwrap();
+        // Nothing written yet: reads as zeros.
+        assert!(read_layer_output(&disk, &dir.join("none.tar")).is_err());
+        qcow2_write(&disk, &bytes);
+        assert!(
+            fs::metadata(&disk).unwrap().len() < 1 << 20,
+            "qcow2 stays small"
+        );
+        let out = dir.join("layer.tar");
+        assert_eq!(read_layer_output(&disk, &out).unwrap(), 1);
+        assert_eq!(fs::read(&out).unwrap(), tar);
     }
 }

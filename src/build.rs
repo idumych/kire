@@ -478,7 +478,8 @@ fn copy_linux(
     for source in &words[..words.len() - 1] {
         sources.push(resolve_context_path(context, &expand(source, build_args, env))?);
     }
-    vm_build.copy(store, &sources, &destination, flags)
+    let flags: Vec<String> = flags.iter().map(|flag| expand(flag, build_args, env)).collect();
+    vm_build.copy(store, &sources, &destination, &flags)
 }
 
 fn commit_layer(
@@ -986,6 +987,7 @@ mod tests {
     #[test]
     fn builds_linux_image_without_run_and_round_trips_save_load() {
         let root = std::env::temp_dir().join(format!("kire-build-test-{}", util::random_hex(6)));
+        let _cleanup = BuildDirGuard(root.clone());
         let store = Store::with_root(root.join("store"));
         store.ensure().unwrap();
         let base = linux_base(&store);
@@ -997,10 +999,10 @@ mod tests {
         fs::write(
             ctx.join("Containerfile"),
             "FROM linuxbase:test\n\
-             ENV GREETING=hi\n\
+             ENV GREETING=hi OWNER=app\n\
              COPY hello.sh /usr/local/bin\n\
              WORKDIR /srv\n\
-             COPY --chown=app app ./\n\
+             COPY --chown=$OWNER app ./\n\
              LABEL org.example=yes\n\
              CMD [\"hello.sh\"]\n",
         )
@@ -1074,6 +1076,7 @@ mod tests {
     #[test]
     fn haiku_build_config_is_unchanged() {
         let root = std::env::temp_dir().join(format!("kire-haiku-build-{}", util::random_hex(6)));
+        let _cleanup = BuildDirGuard(root.clone());
         let store = Store::with_root(root.join("store"));
         store.ensure().unwrap();
         let staging = root.join("base");
@@ -1118,6 +1121,5 @@ mod tests {
         }
         assert_eq!(config["config"]["Shell"], serde_json::json!(["/boot/system/bin/sh", "-c"]), "{text}");
         assert_eq!(image.manifest.layers.len(), 3);
-        let _ = fs::remove_dir_all(&root);
     }
 }
