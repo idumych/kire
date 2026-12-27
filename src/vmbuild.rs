@@ -20,6 +20,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Builder, EntryType, Header};
 
+use crate::oci::{Descriptor, ImageConfig, MEDIA_TYPE_OCI_LAYER_GZIP};
+use crate::store::{ImageRecord, Store};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Dir,
@@ -603,6 +606,272 @@ pub fn read_layer_output(disk: &Path, out: &Path) -> Result<usize> {
     Ok(count)
 }
 
+/// Largest layer one RUN step may write (KIRE_BUILD_LAYER_MAX, bytes or
+/// with a K/M/G suffix). The output disk is this big plus 8 bytes.
+fn layer_max() -> Result<u64> {
+    let Ok(value) = std::env::var("KIRE_BUILD_LAYER_MAX") else {
+        return Ok(1 << 30);
+    };
+    let value = value.trim();
+    let (digits, shift) = match value.chars().last() {
+        Some('k' | 'K') => (&value[..value.len() - 1], 10),
+        Some('m' | 'M') => (&value[..value.len() - 1], 20),
+        Some('g' | 'G') => (&value[..value.len() - 1], 30),
+        _ => (value, 0),
+    };
+    let n: u64 = digits
+        .parse()
+        .with_context(|| format!("invalid KIRE_BUILD_LAYER_MAX: {value}"))?;
+    Ok(n << shift)
+}
+
+/// A layer a build step produced.
+pub struct NewLayer {
+    pub descriptor: Descriptor,
+    pub diff_id: String,
+}
+
+/// State of one Linux `kire build`: the image's layers so far, a lazily
+/// built path index, and the VM disk holding the image so far.
+pub struct LinuxBuild {
+    base: ImageRecord,
+    work: PathBuf,
+    /// Blob path and media type of every layer so far (base + new).
+    layers: Vec<(PathBuf, String)>,
+    /// Index and the number of layers applied to it.
+    index: Option<(PathIndex, usize)>,
+    /// Current build disk and the number of layers it holds.
+    disk: Option<(PathBuf, usize)>,
+    steps: usize,
+}
+
+impl LinuxBuild {
+    pub fn new(store: &Store, base: &ImageRecord, work: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&work)?;
+        let mut layers = Vec::new();
+        for layer in &base.manifest.layers {
+            if layer.media_type.contains("zstd") {
+                bail!(
+                    "zstd-compressed layers are not supported yet ({})",
+                    layer.digest
+                );
+            }
+            layers.push((store.blob_path(&layer.digest)?, layer.media_type.clone()));
+        }
+        Ok(Self {
+            base: base.clone(),
+            work,
+            layers,
+            index: None,
+            disk: None,
+            steps: 0,
+        })
+    }
+
+    fn layer_paths(&self) -> Vec<PathBuf> {
+        self.layers.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn index(&mut self) -> Result<&PathIndex> {
+        let (index, applied) = self.index.get_or_insert_with(Default::default);
+        for (path, _) in &self.layers[*applied..] {
+            index.apply_blob(path)?;
+            *applied += 1;
+        }
+        Ok(&self.index.as_ref().unwrap().0)
+    }
+
+    /// Gzip and store an uncompressed layer tar; record it.
+    fn add_layer(&mut self, store: &Store, tar: &Path) -> Result<NewLayer> {
+        if let Some((index, applied)) = &mut self.index {
+            if *applied == self.layers.len() {
+                index.apply_layer(BufReader::new(File::open(tar)?))?;
+                *applied += 1;
+            }
+        }
+        let (digest, diff_id, size) = store.store_layer_tar(tar)?;
+        self.layers.push((
+            store.blob_path(&digest)?,
+            MEDIA_TYPE_OCI_LAYER_GZIP.to_string(),
+        ));
+        Ok(NewLayer {
+            descriptor: Descriptor::new(MEDIA_TYPE_OCI_LAYER_GZIP, digest, size),
+            diff_id,
+        })
+    }
+
+    /// COPY/ADD: build the layer from the context, no VM needed.
+    /// `flags` are the instruction's `--chown=`/`--chmod=` options.
+    pub fn copy(
+        &mut self,
+        store: &Store,
+        sources: &[PathBuf],
+        dest: &str,
+        flags: &[String],
+    ) -> Result<NewLayer> {
+        let mut options = CopyOptions::default();
+        for flag in flags {
+            if let Some(value) = flag.strip_prefix("--chown=") {
+                options.chown = Some(resolve_chown(value, &self.layer_paths())?);
+            } else if let Some(value) = flag.strip_prefix("--chmod=") {
+                options.chmod = Some(
+                    u32::from_str_radix(value, 8)
+                        .with_context(|| format!("--chmod must be octal: {value}"))?,
+                );
+            } else {
+                eprintln!("kire: ignoring COPY option {flag}");
+            }
+        }
+        self.steps += 1;
+        let tar = self.work.join(format!("copy{}.tar", self.steps));
+        let index = self.index()?.clone();
+        copy_layer(&index, sources, dest, &options, &tar)?;
+        self.add_layer(store, &tar)
+    }
+
+    /// The disk holding every layer so far, made incrementally.
+    fn current_disk(&mut self, store: &Store) -> Result<PathBuf> {
+        let (disk, held) = match self.disk.take() {
+            Some(current) => current,
+            None => (
+                launcher::ensure_image_disk(store, &self.base)?,
+                self.base.manifest.layers.len(),
+            ),
+        };
+        if held == self.layers.len() {
+            self.disk = Some((disk.clone(), held));
+            return Ok(disk);
+        }
+        let next = self.work.join(format!("disk{}.qcow2", self.layers.len()));
+        launcher::unpack_to_disk(
+            store,
+            &self.base.config,
+            &next,
+            Some(&disk),
+            &self.layers[held..],
+        )
+        .context("applying the new layers to the build disk")?;
+        self.disk = Some((next.clone(), self.layers.len()));
+        Ok(next)
+    }
+
+    /// RUN: one VM in build mode. None when the step changed nothing.
+    pub fn run(
+        &mut self,
+        store: &Store,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: &str,
+        user: &str,
+    ) -> Result<Option<NewLayer>> {
+        let disk = self.current_disk(store)?;
+        self.steps += 1;
+        let step = self.steps;
+        let top = self.work.join(format!("run{step}.qcow2"));
+        let scratch = self.work.join(format!("run{step}-scratch.qcow2"));
+        let output = self.work.join(format!("run{step}-layer.raw"));
+        let max = layer_max()?;
+        launcher::create_qcow2(&top, Some(&disk))?;
+        launcher::create_qcow2(&scratch, None)?;
+        File::create(&output)
+            .and_then(|file| file.set_len(max + 8))
+            .with_context(|| format!("creating {}", output.display()))?;
+        let config = step_config(argv, env, cwd, user, max);
+        let code =
+            launcher::run_build_step(store, &self.base.config, &config, &top, &output, &scratch);
+        let _ = fs::remove_file(&top);
+        let _ = fs::remove_file(&scratch);
+        let code = code?;
+        if code != 0 {
+            let _ = fs::remove_file(&output);
+            bail!("exit code {code}");
+        }
+        let tar = self.work.join(format!("run{step}.tar"));
+        let entries = read_layer_output(&output, &tar);
+        let _ = fs::remove_file(&output);
+        if entries? == 0 {
+            let _ = fs::remove_file(&tar);
+            return Ok(None);
+        }
+        self.add_layer(store, &tar).map(Some)
+    }
+}
+
+/// Config JSON for a build-mode VM (design § build).
+pub fn step_config(
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: &str,
+    user: &str,
+    layer_max: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "mode": "build",
+        "argv": argv,
+        "env": env.into_iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
+        "cwd": cwd,
+        "user": user,
+        "hostname": crate::util::random_hex(6),
+        "tty": false,
+        "stdin": false,
+        "rows": 24,
+        "cols": 80,
+        "network": "user",
+        "dns": ["10.0.2.3"],
+        "volumes": [],
+        "keep_running": false,
+        "layer_dev": "vdc",
+        "layer_max": layer_max,
+        "scratch_dev": "vdd",
+    })
+}
+
+/// HOOK(host): the VM launcher (src/vm.rs, src/vmrun.rs on linux-vm-host).
+/// Until both branches are merged these stubs refuse; after the merge the
+/// bodies become the calls in the comments.
+mod launcher {
+    use super::*;
+
+    pub fn ensure_image_disk(_store: &Store, _image: &ImageRecord) -> Result<PathBuf> {
+        // crate::vmrun::ensure_image_disk(store, image)
+        bail!("building from Linux images needs the VM launcher (not merged yet)")
+    }
+
+    pub fn unpack_to_disk(
+        _store: &Store,
+        _config: &ImageConfig,
+        _out: &Path,
+        _backing: Option<&Path>,
+        _layers: &[(PathBuf, String)],
+    ) -> Result<()> {
+        // let arch = crate::vm::linux_image_arch(config)?;
+        // crate::vmrun::unpack_to_disk(store, arch, out, backing, layers)
+        bail!("building from Linux images needs the VM launcher (not merged yet)")
+    }
+
+    pub fn create_qcow2(_path: &Path, _backing: Option<&Path>) -> Result<()> {
+        // crate::vm::create_qcow2(path, crate::vm::IMAGE_DISK_SIZE, backing)
+        bail!("building from Linux images needs the VM launcher (not merged yet)")
+    }
+
+    /// vda = `top`, vdc = `output` (raw), vdd = `scratch`; returns the exit code.
+    pub fn run_build_step(
+        _store: &Store,
+        _image: &ImageConfig,
+        _config: &serde_json::Value,
+        _top: &Path,
+        _output: &Path,
+        _scratch: &Path,
+    ) -> Result<i32> {
+        // use crate::vm::Drive;
+        // let arch = crate::vm::linux_image_arch(image)?;
+        // let drive = |path: &Path, format| Drive { path: path.to_path_buf(), format, readonly: false };
+        // crate::vmrun::run_foreground(store, arch, config, drive(top, "qcow2"),
+        //     vec![drive(output, "raw"), drive(scratch, "qcow2")])
+        bail!("building from Linux images needs the VM launcher (not merged yet)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,7 +1075,14 @@ mod tests {
             chown: Some((1000, 1000)),
             chmod: Some(0o600),
         };
-        copy_layer(&index, &[src.clone()], "/lib64/app", &options, &out).unwrap();
+        copy_layer(
+            &index,
+            std::slice::from_ref(&src),
+            "/lib64/app",
+            &options,
+            &out,
+        )
+        .unwrap();
         let entries = layer_entries(&out);
         // /lib64 -> usr/lib, so everything lands under usr/lib.
         assert!(
