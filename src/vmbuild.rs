@@ -37,6 +37,7 @@ pub struct IndexEntry {
     pub mode: u32,
     pub uid: u64,
     pub gid: u64,
+    pub mtime: u64,
 }
 
 /// Paths of an image (relative, no leading `/`) and their metadata, from
@@ -131,6 +132,7 @@ impl PathIndex {
                     mode: header.mode().unwrap_or(0o755) & 0o7777,
                     uid: header.uid().unwrap_or(0),
                     gid: header.gid().unwrap_or(0),
+                    mtime: header.mtime().unwrap_or(0),
                 },
             ));
         }
@@ -143,6 +145,7 @@ impl PathIndex {
                 mode: 0o644,
                 uid: 0,
                 gid: 0,
+                mtime: 0,
             });
             self.insert(rel, entry);
         }
@@ -361,7 +364,7 @@ impl CopyLayer<'_> {
                     mode: existing.mode,
                     uid: existing.uid,
                     gid: existing.gid,
-                    mtime: meta.map(|m| m.mtime().max(0) as u64).unwrap_or(0),
+                    mtime: existing.mtime,
                 };
                 self.items.entry(at).or_insert(item);
             }
@@ -371,7 +374,9 @@ impl CopyLayer<'_> {
         let mode = meta
             .map(|m| m.permissions().mode() & 0o7777)
             .unwrap_or(0o755);
-        let mtime = meta.map(|m| m.mtime().max(0) as u64).unwrap_or(0);
+        let mtime = meta
+            .map(|m| m.mtime().max(0) as u64)
+            .unwrap_or_else(crate::util::now_unix);
         self.items.insert(
             at,
             Item::Dir {
@@ -434,6 +439,7 @@ impl CopyLayer<'_> {
     /// Add entries for every parent directory not already in the layer:
     /// existing ones keep the image's metadata, missing ones are 0755.
     fn add_parents(&mut self) {
+        let now = crate::util::now_unix();
         let paths: Vec<PathBuf> = self.items.keys().cloned().collect();
         for path in paths {
             let mut parent = path.parent();
@@ -446,7 +452,7 @@ impl CopyLayer<'_> {
                         mode: existing.mode,
                         uid: existing.uid,
                         gid: existing.gid,
-                        mtime: 0,
+                        mtime: existing.mtime,
                     },
                     _ => {
                         let (uid, gid) = self.options.chown.unwrap_or((0, 0));
@@ -454,7 +460,7 @@ impl CopyLayer<'_> {
                             mode: 0o755,
                             uid,
                             gid,
-                            mtime: 0,
+                            mtime: now,
                         }
                     }
                 };
