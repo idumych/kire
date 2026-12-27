@@ -250,11 +250,31 @@ pub struct PackOptions {
     pub lower: Option<PathBuf>,
 }
 
+/// A stub init made that is still an empty file, or a dir holding only
+/// such stubs (the parents init made for a mount point).
 fn is_stub(opt: &PackOptions, rel: &[u8], path: &Path, m: &fs::Metadata) -> io::Result<bool> {
     let ft = m.file_type();
-    Ok(opt.skip_if_empty.contains(rel)
-        && ((ft.is_file() && m.len() == 0)
-            || (ft.is_dir() && fs::read_dir(path)?.next().is_none())))
+    if !opt.skip_if_empty.contains(rel) {
+        return Ok(false);
+    }
+    if ft.is_file() {
+        return Ok(m.len() == 0);
+    }
+    if !ft.is_dir() {
+        return Ok(false);
+    }
+    for e in fs::read_dir(path)? {
+        let e = e?;
+        let mut crel = rel.to_vec();
+        crel.push(b'/');
+        crel.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(
+            e.file_name().as_os_str(),
+        ));
+        if !is_stub(opt, &crel, &e.path(), &fs::symlink_metadata(e.path())?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// See `PackOptions::lower`.
@@ -551,11 +571,17 @@ mod tests {
         fs::hard_link(src.join("a/b/f"), src.join("a/h")).unwrap();
         std::os::unix::fs::symlink("b/f", src.join("a/s")).unwrap();
         fs::write(src.join("empty-stub"), "").unwrap();
+        // Parents init made for a stub file (a resolv.conf symlink target).
+        fs::create_dir_all(src.join("run/x")).unwrap();
+        fs::write(src.join("run/x/stub.conf"), "").unwrap();
         fs::set_permissions(src.join("a/b/f"), fs::Permissions::from_mode(0o751)).unwrap();
         let mut w = Writer::new(Vec::new());
         let opt = PackOptions {
             overlay: false,
-            skip_if_empty: [b"empty-stub".to_vec()].into_iter().collect(),
+            skip_if_empty: [&b"empty-stub"[..], b"run", b"run/x", b"run/x/stub.conf"]
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect(),
             lower: None,
         };
         pack(&src, &mut w, &opt).unwrap();

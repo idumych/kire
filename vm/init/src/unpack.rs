@@ -18,15 +18,17 @@ pub fn unpack(cfg: &Value) -> R<()> {
     // "mkfs": true formats, false never does (vda must already hold the
     // previous build step's filesystem); absent: format only a blank disk.
     let has_fs = vm::has_ext4("/dev/vda")?;
+    // "uuid": fixed filesystem UUID and hash seed (see vm::mke2fs).
+    let uuid = cfg.get("uuid").and_then(Value::as_str);
     match cfg.get("mkfs").and_then(Value::as_bool) {
-        Some(true) => vm::mke2fs("/dev/vda")?,
+        Some(true) => vm::mke2fs("/dev/vda", uuid)?,
         Some(false) if !has_fs => {
             return Err(Fail::other(
                 "mkfs is false but /dev/vda has no ext4 filesystem",
             ))
         }
         Some(false) => {}
-        None if !has_fs => vm::mke2fs("/dev/vda")?,
+        None if !has_fs => vm::mke2fs("/dev/vda", uuid)?,
         None => {}
     }
     fs::create_dir_all(ROOT)?;
@@ -66,19 +68,16 @@ fn apply_blob(dev: &str, media_type: &str) -> R<()> {
         let _ = io::copy(&mut input, &mut io::sink());
         drop(input);
         let st = child.wait()?;
-        let applied = r?;
-        if !st.success() && !applied.clean_end {
+        // A CRC or length error only shows at the end of the stream, after
+        // the tar itself may have ended cleanly. (busybox gzip ignores the
+        // zero padding after the blob's last byte.)
+        if !st.success() {
             return Err(Fail::other(format!(
-                "gzip -dc failed ({}) and the tar is incomplete",
+                "gzip -dc failed ({}): corrupt layer",
                 st
             )));
         }
-        if !st.success() {
-            // busybox gzip complains about the zero padding QEMU adds after
-            // the blob's last byte; the tar stream itself was complete.
-            eprintln!("kire-init: note: gzip on {} exited with {}", dev, st);
-        }
-        Ok(())
+        r.map(drop)
     } else {
         apply_chrooted(&mut BufReader::with_capacity(1 << 20, f)).map(drop)
     }

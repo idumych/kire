@@ -26,11 +26,10 @@ Haiku images run as **Haiku binaries**, with Haiku's native `chroot()` as the
 isolation primitive. Linux images run too, each in its own small Linux VM:
 see the next section.
 
-## Linux images (added in this fork)
+## Linux images
 
-This fork (the `linux-vm` branch of
-[idumych/kire](https://github.com/idumych/kire)) lets kire **run Linux
-images**, not just store them. The same commands work for both kinds:
+kire also **runs Linux images**, not just stores them. The same commands
+work for both kinds:
 
 ```
 $ kire run --rm alpine:3.20 echo hello from Linux
@@ -73,7 +72,8 @@ machine, started with QEMU.
 - **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
   `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
   overlay; the changes come back as an OCI layer. The result is a normal
-  linux image you can `run`, `save` and `push`.
+  linux image you can `run`, `save` and `push`. `COPY`/`ADD` take `--chown`
+  and `--chmod`; other options such as `--from` are refused.
 
 **Needs:** `qemu` and `qemu-img` from HaikuPorts (`pkgman install qemu`).
 kire uses **NVMM** acceleration on Renku kernels hrev60072+4328 or newer
@@ -100,7 +100,8 @@ hardware, aarch64, and `kire push` of a Linux image. The full design is in
 * `build` — Dockerfile/Containerfile syntax with `FROM`, `RUN`, `COPY`, `ADD`,
   `ENV`, `ARG`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `SHELL`, `LABEL`,
   `EXPOSE`, and `VOLUME`.
-* `import`, `export`, `save`, `load` — rootfs tars and OCI image-layout tars.
+* `import`, `export`, `save`, `load` — rootfs tars and OCI image-layout tars
+  (`export` is for Haiku images only).
 * OCI layer handling: gzip/plain tar, whiteouts, opaque directories, hardlink
   fallback (BFS has no hard links), and safe symlink resolution below the
   rootfs.
@@ -383,10 +384,15 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 
 ## Limitations
 
-* **Haiku binaries only.** OCI is used as a packaging/transport format; Linux
-  ELF binaries and Linux syscalls are not emulated. `pull alpine` works, but
-  `run alpine` intentionally refuses unless `--allow-foreign` is passed (and
-  then the exec fails).
+* **Linux images run in a VM, not natively.** Linux ELF binaries and Linux
+  syscalls are not emulated: each Linux container is its own QEMU VM (see
+  "Linux images"), for images of the host's architecture only. Images of
+  other platforms are refused unless `--allow-foreign` is passed (and then
+  the exec fails).
+* **Linux images: no `export`.** Their files live on a VM disk, not on BFS;
+  `kire export` refuses them (use `kire save`). `-v` volumes are copied in at
+  start and back at exit, not shared live; a running Linux container does
+  not see host-side changes to a volume.
 * No namespaces, cgroups, PID isolation, network isolation, or capability
   model. On hosts with team-jail support a container only sees and signals
   teams in its own jail; otherwise it shares the host process table. The
@@ -406,11 +412,12 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
 * `load` reads the first manifest in an OCI index; multi-platform OCI layout
   archives are not selected per platform.
 * zstd-compressed OCI layers are not implemented yet; gzip and plain tar work.
-* No TTY allocation (`-t`/`-i` podman flags), no port publishing, no health
-  checks, no multi-stage builds, no `ADD` URL/tar auto-extraction, and no
+* Haiku images: no TTY allocation (`-t`/`-i` are accepted and ignored) and
+  no port publishing; Linux images have both. No health checks, no
+  multi-stage builds, no `ADD` URL/tar auto-extraction, and no
   `.dockerignore`.
-* Attached `run`/`exec` inherit the terminal; only detached runs capture
-  `logs` in `stdio.log`.
+* Haiku images: attached `run`/`exec` inherit the terminal; only detached
+  runs capture `logs` in `stdio.log`.
 * `push` is implemented against the standard registry v2 upload flow but is
   less battle-tested than `pull`.
 * Registry credentials are stored inline in a Docker-compatible `auths` file;

@@ -13,7 +13,10 @@
 #                  not the build machine's; CI builds natively without it
 #   WORK           build directory (default: build/vmkit-<arch>)
 #   DL             download cache (default: build/vmkit-dl)
-#   OUT            where the tarball goes (default: build)
+#   OUT            where the tarball goes (default: build); the exact source
+#                  tarballs used are copied to $OUT/sources/
+#   REPO_URL       the kire repository named in SOURCES (default: the URL of
+#                  the git remote "origin"); CI sets it to its own repository
 #   JOBS           parallel jobs (default: nproc)
 #
 # Needs: curl, sha256sum, tar, xz, bzip2, gzip, lz4, cpio, make, gcc, flex, bison,
@@ -95,13 +98,19 @@ fetch() { # url sha256 -> path of the verified file in $DL
 unpack() { # url sha256 dir
     local f
     f=$(fetch "$1" "$2")
+    # The sources go out with the kit (GPL): keep the exact files.
+    mkdir -p "$OUT/sources"
+    cp "$f" "$OUT/sources/"
     if [ ! -d "$WORK/src/$3" ]; then
         mkdir -p "$WORK/src"
         tar -xf "$f" -C "$WORK/src"
     fi
 }
 
+REPO_URL=${REPO_URL:-$(git -C "$ROOT" remote get-url origin 2>/dev/null | sed -e 's/\.git$//' -e 's|^git@github.com:|https://github.com/|' || true)}
+REPO_URL=${REPO_URL:-"(the kire repository)"}
 mkdir -p "$WORK" "$OUT"
+rm -rf "$OUT/sources"
 unpack "$LINUX_URL" "$LINUX_SHA" "linux-$LINUX_V"
 unpack "$BUSYBOX_URL" "$BUSYBOX_SHA" "busybox-$BUSYBOX_V"
 unpack "$E2FS_URL" "$E2FS_SHA" "e2fsprogs-$E2FS_V"
@@ -240,9 +249,11 @@ cat >"$KIT/SOURCES" <<EOF
 kire VM kit $N for $ARCH
 
 The kernel and the programs in initramfs.gz are free software. Their
-complete sources are at the URLs below (SHA-256 of each tarball given); the
-build scripts and kernel configuration are in vm/ of
-https://github.com/idumych/kire (tag vmkit-$N).
+complete sources are the tarballs below (SHA-256 given). Copies of exactly
+these files are attached to the release this kit comes from,
+$REPO_URL/releases/tag/vmkit-$N
+next to the kit tarballs. The build scripts and kernel configuration are in
+vm/ of $REPO_URL (tag vmkit-$N).
 
 Linux $LINUX_V (GPL-2.0)
   $LINUX_URL
@@ -262,7 +273,7 @@ musl $MUSL_V (MIT), statically linked into busybox, mke2fs and /init
   $MUSL_URL
   sha256 $MUSL_SHA
 
-/init: kire's guest init, vm/init in https://github.com/idumych/kire
+/init: kire's guest init, vm/init in $REPO_URL
   (MIT, like kire), statically linked with the Rust standard library
   and the libc crate.
 EOF

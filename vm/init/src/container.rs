@@ -150,16 +150,9 @@ fn spawn(s: &Spec, hostname: &str) -> R<Child> {
     };
     // A missing cwd (WORKDIR) is created owned by the user it runs as, as
     // BuildKit does, so `USER x` + `WORKDIR /w` leaves /w writable by x.
-    let mut p = root.to_path_buf();
-    for part in cwd.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        p.push(part);
-        if fs::symlink_metadata(&p).is_err() {
-            if fs::create_dir(&p).is_err() {
-                break;
-            }
-            let _ = sys::lchown(&p, user.uid, user.gid);
-        }
-    }
+    let _ = make_in(root, &cwd, true, |p, _| {
+        let _ = sys::lchown(p, user.uid, user.gid);
+    });
 
     let root_c = sys::cpath(root)?;
     let cwd_c = CString::new(cwd.clone()).map_err(|_| Fail::other("bad cwd"))?;
@@ -605,21 +598,80 @@ fn kill_all() {
     }
 }
 
-/// Create `rel` under the root if it is missing, remembering that we did.
-fn ensure(root: &Path, rel: &str, dir: bool, stubs: &mut HashSet<Vec<u8>>) -> io::Result<PathBuf> {
-    let p = root.join(rel);
-    if fs::symlink_metadata(&p).is_err() {
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
+/// `path` as the container sees it, relative to `root`: symlinks are
+/// followed with `root` as `/`, so an absolute link target or `..` never
+/// leaves the root (the image's `/var/run -> /run` means the container's
+/// /run, not init's). Parts that do not exist are kept as given.
+fn resolve_in(root: &Path, path: &str) -> io::Result<Vec<String>> {
+    let mut todo: Vec<String> = path.split('/').rev().map(str::to_string).collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part.as_str() {
+            "" | "." => continue,
+            ".." => {
+                out.pop();
+                continue;
+            }
+            _ => {}
         }
-        if dir {
-            fs::create_dir(&p)?;
-        } else {
-            File::create(&p)?;
+        let mut p = root.to_path_buf();
+        p.extend(&out);
+        p.push(&part);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                let target = fs::read_link(&p)?;
+                let target = target.to_string_lossy();
+                if target.starts_with('/') {
+                    out.clear();
+                }
+                todo.extend(target.split('/').rev().map(str::to_string));
+            }
+            _ => out.push(part),
         }
-        stubs.insert(rel.as_bytes().to_vec());
+    }
+    Ok(out)
+}
+
+/// Resolve `path` inside `root` (see `resolve_in`) and create what is
+/// missing of it: directories, and a file at the end unless `dir`.
+/// `created(path, rel)` is called for each thing made.
+fn make_in(
+    root: &Path,
+    path: &str,
+    dir: bool,
+    mut created: impl FnMut(&Path, &str),
+) -> io::Result<PathBuf> {
+    let parts = resolve_in(root, path)?;
+    let mut p = root.to_path_buf();
+    let mut rel = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        p.push(part);
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(part);
+        if fs::symlink_metadata(&p).is_err() {
+            if dir || i + 1 < parts.len() {
+                fs::create_dir(&p)?;
+            } else {
+                File::create(&p)?;
+            }
+            created(&p, &rel);
+        }
     }
     Ok(p)
+}
+
+/// Create `rel` inside the root if it is missing, remembering what we made.
+fn ensure(root: &Path, rel: &str, dir: bool, stubs: &mut HashSet<Vec<u8>>) -> io::Result<PathBuf> {
+    make_in(root, rel, dir, |_, r| {
+        stubs.insert(r.as_bytes().to_vec());
+    })
 }
 
 fn setup_dev(dev: &Path) -> io::Result<()> {
@@ -709,13 +761,9 @@ fn setup_etc(root: &Path, cfg: &Value, hostname: &str, stubs: &mut HashSet<Vec<u
     ] {
         let src = Path::new("/run/kire").join(name);
         fs::write(&src, content)?;
-        let rel = format!("etc/{}", name);
-        let target = root.join(&rel);
-        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
-            // Mounting would follow the link outside the container.
-            fs::remove_file(&target)?;
-        }
-        ensure(root, &rel, false, stubs)?;
+        // A symlink (Debian's resolv.conf -> /run/...) is followed inside
+        // the root and the mount goes on its target, made if missing.
+        let target = ensure(root, &format!("etc/{}", name), false, stubs)?;
         sys::mount(src.to_str().unwrap(), &target, "", libc::MS_BIND, "")?;
     }
     Ok(())
@@ -848,7 +896,7 @@ pub fn container(cfg: &Value, build: bool, ports: vm::Ports) -> R<()> {
         fs::create_dir_all("/scratch")?;
         sys::mount("/dev/vda", Path::new("/lower"), "ext4", libc::MS_RDONLY, "")?;
         let scratch = format!("/dev/{}", non_empty(cfg.str_of("scratch_dev"), "vdd"));
-        vm::mke2fs(&scratch)?;
+        vm::mke2fs(&scratch, None)?;
         sys::mount(&scratch, Path::new("/scratch"), "ext4", 0, "noinit_itable")?;
         fs::create_dir_all("/scratch/upper")?;
         fs::create_dir_all("/scratch/work")?;
@@ -960,5 +1008,63 @@ fn non_empty<'a>(s: &'a str, default: &'a str) -> &'a str {
         default
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kire-init-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Debian's `/var/run -> /run` (absolute) and a relative link that
+    /// climbs above the root both resolve inside it.
+    #[test]
+    fn paths_resolve_inside_the_root() {
+        let d = tmpdir("resolve");
+        let root = d.join("root");
+        fs::create_dir_all(root.join("run")).unwrap();
+        fs::create_dir_all(root.join("var")).unwrap();
+        fs::create_dir_all(root.join("etc")).unwrap();
+        symlink("/run", root.join("var/run")).unwrap();
+        symlink("../../../../run/x/stub.conf", root.join("etc/resolv.conf")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        assert_eq!(resolve_in(&root, "/var/run/app").unwrap(), ["run", "app"]);
+        assert_eq!(
+            resolve_in(&root, "var/./run/../run/app/").unwrap(),
+            ["run", "app"]
+        );
+        assert_eq!(resolve_in(&root, "/../..").unwrap(), Vec::<String>::new());
+        assert!(resolve_in(&root, "/loop/x").is_err());
+
+        let mut stubs = HashSet::new();
+        let vol = ensure(&root, "var/run/app", true, &mut stubs).unwrap();
+        assert_eq!(vol, root.join("run/app"));
+        assert!(root.join("run/app").is_dir());
+        let conf = ensure(&root, "etc/resolv.conf", false, &mut stubs).unwrap();
+        assert_eq!(conf, root.join("run/x/stub.conf"));
+        assert!(conf.is_file());
+        // The image's symlink is left alone.
+        assert!(fs::symlink_metadata(root.join("etc/resolv.conf"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let mut want: Vec<&[u8]> = vec![b"run/app", b"run/x", b"run/x/stub.conf"];
+        let mut got: Vec<&[u8]> = stubs.iter().map(Vec::as_slice).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        // A WORKDIR under the link.
+        let mut made = Vec::new();
+        let w = make_in(&root, "/var/run/w/x", true, |_, r| made.push(r.to_string())).unwrap();
+        assert_eq!(w, root.join("run/w/x"));
+        assert_eq!(made, ["run/w", "run/w/x"]);
+        fs::remove_dir_all(&d).unwrap();
     }
 }

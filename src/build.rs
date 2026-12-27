@@ -311,8 +311,8 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                 )?;
             }
             "COPY" | "ADD" => {
-                let (flags, words) = parse_copy_words(&instruction.args)?;
                 if let Some(vm_build) = &mut vm_build {
+                    let (flags, words) = parse_copy_flags(&instruction.args)?;
                     let layer = copy_linux(vm_build, store, &context, &workdir, &flags, &words, &arg_values, &env)
                         .with_context(|| {
                             format!("{} failed at line {}", instruction.name, instruction.line)
@@ -326,6 +326,7 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
                     );
                     continue;
                 }
+                let words = parse_copy_words(&instruction.args)?;
                 let before = layer::snapshot(&rootfs_dir)?;
                 copy_into_rootfs(
                     &context,
@@ -368,7 +369,9 @@ pub fn build(store: &Store, context: &Path, options: &BuildOptions) -> Result<Im
     config.config.entrypoint = entrypoint;
     config.config.cmd = cmd;
     config.config.user = user;
-    config.config.shell = if shell_set { Some(shell) } else { None };
+    // Haiku images always record SHELL (as before Linux support); Linux
+    // ones only when set, like Docker.
+    config.config.shell = if shell_set || !linux { Some(shell) } else { None };
     config.config.labels = if labels.is_empty() { None } else { Some(labels) };
     config.config.exposed_ports = if exposed.is_empty() { None } else { Some(exposed) };
     config.config.volumes = if volumes.is_empty() { None } else { Some(volumes) };
@@ -475,7 +478,8 @@ fn copy_linux(
     for source in &words[..words.len() - 1] {
         sources.push(resolve_context_path(context, &expand(source, build_args, env))?);
     }
-    vm_build.copy(store, &sources, &destination, flags)
+    let flags: Vec<String> = flags.iter().map(|flag| expand(flag, build_args, env)).collect();
+    vm_build.copy(store, &sources, &destination, &flags)
 }
 
 fn commit_layer(
@@ -635,9 +639,24 @@ fn parse_json_array(args: &str) -> Result<Option<Vec<String>>> {
     Ok(Some(out))
 }
 
-/// Split COPY/ADD arguments into leading `--flag=value` options and the
-/// sources + destination (shell words or a JSON array).
-fn parse_copy_words(args: &str) -> Result<(Vec<String>, Vec<String>)> {
+fn parse_copy_words(args: &str) -> Result<Vec<String>> {
+    if let Some(values) = parse_json_array(args)? {
+        return Ok(values);
+    }
+    let words = shell_words(args)?;
+    let words: Vec<String> = words
+        .into_iter()
+        .filter(|word| !word.starts_with("--"))
+        .collect();
+    if words.len() < 2 {
+        bail!("COPY/ADD needs at least one source and a destination");
+    }
+    Ok(words)
+}
+
+/// Linux builds: split COPY/ADD arguments into leading `--flag=value`
+/// options and the sources + destination (shell words or a JSON array).
+fn parse_copy_flags(args: &str) -> Result<(Vec<String>, Vec<String>)> {
     let mut flags = Vec::new();
     let mut rest = args.trim_start();
     while rest.starts_with("--") {
@@ -885,10 +904,10 @@ mod tests {
     #[test]
     fn splits_copy_flags_from_words() {
         let (flags, words) =
-            parse_copy_words("--chown=app:app --chmod=755 [\"a b\", \"/dst/\"]").unwrap();
+            parse_copy_flags("--chown=app:app --chmod=755 [\"a b\", \"/dst/\"]").unwrap();
         assert_eq!(flags, vec!["--chown=app:app", "--chmod=755"]);
         assert_eq!(words, vec!["a b", "/dst/"]);
-        let (flags, words) = parse_copy_words("src /dst").unwrap();
+        let (flags, words) = parse_copy_flags("src /dst").unwrap();
         assert!(flags.is_empty());
         assert_eq!(words, vec!["src", "/dst"]);
     }
@@ -968,6 +987,7 @@ mod tests {
     #[test]
     fn builds_linux_image_without_run_and_round_trips_save_load() {
         let root = std::env::temp_dir().join(format!("kire-build-test-{}", util::random_hex(6)));
+        let _cleanup = BuildDirGuard(root.clone());
         let store = Store::with_root(root.join("store"));
         store.ensure().unwrap();
         let base = linux_base(&store);
@@ -979,10 +999,10 @@ mod tests {
         fs::write(
             ctx.join("Containerfile"),
             "FROM linuxbase:test\n\
-             ENV GREETING=hi\n\
+             ENV GREETING=hi OWNER=app\n\
              COPY hello.sh /usr/local/bin\n\
              WORKDIR /srv\n\
-             COPY --chown=app app ./\n\
+             COPY --chown=$OWNER app ./\n\
              LABEL org.example=yes\n\
              CMD [\"hello.sh\"]\n",
         )
@@ -1048,5 +1068,58 @@ mod tests {
             shell_words("COPY \"hello world\" /dest").unwrap(),
             vec!["COPY", "hello world", "/dest"]
         );
+    }
+
+    /// A Haiku build's config (timestamps and layer ids aside) is the
+    /// same as before Linux support: SHELL is always recorded, COPY flags
+    /// are ignored. KIRE_PRINT_HAIKU_CONFIG=1 prints it for comparing.
+    #[test]
+    fn haiku_build_config_is_unchanged() {
+        let root = std::env::temp_dir().join(format!("kire-haiku-build-{}", util::random_hex(6)));
+        let _cleanup = BuildDirGuard(root.clone());
+        let store = Store::with_root(root.join("store"));
+        store.ensure().unwrap();
+        let staging = root.join("base");
+        fs::create_dir_all(staging.join("boot/home")).unwrap();
+        fs::write(staging.join("boot/home/readme"), "base\n").unwrap();
+        let tag = ImageReference::parse("haikubase:test").unwrap().canonical_name();
+        store
+            .create_single_layer_image(Some(&tag), &staging, crate::oci::ImageConfig::default(), Vec::new())
+            .unwrap();
+        let ctx = root.join("ctx");
+        fs::create_dir_all(&ctx).unwrap();
+        fs::write(ctx.join("f.txt"), "f\n").unwrap();
+        fs::write(ctx.join("g.txt"), "g\n").unwrap();
+        fs::write(
+            ctx.join("Containerfile"),
+            "FROM haikubase:test\n\
+             ARG V=1\n\
+             ENV A=b PATH=/boot/system/bin\n\
+             WORKDIR /app\n\
+             COPY --chown=user f.txt ./\n\
+             COPY [\"g.txt\", \"/g/\"]\n\
+             LABEL l=1\n\
+             EXPOSE 80\n\
+             VOLUME /data\n\
+             USER user\n\
+             ENTRYPOINT [\"/bin/x\"]\n\
+             CMD [\"y\"]\n",
+        )
+        .unwrap();
+        let options = BuildOptions { tag: Some("built:haiku".into()), no_pull: true, ..Default::default() };
+        let image = build(&store, &ctx, &options).unwrap();
+        let bytes = fs::read(store.blob_path(&image.config_digest).unwrap()).unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        config.as_object_mut().unwrap().remove("created");
+        config["rootfs"]["diff_ids"] = serde_json::Value::Null;
+        for h in config["history"].as_array_mut().unwrap() {
+            h.as_object_mut().unwrap().remove("created");
+        }
+        let text = serde_json::to_string_pretty(&config).unwrap();
+        if std::env::var_os("KIRE_PRINT_HAIKU_CONFIG").is_some() {
+            println!("HAIKU-CONFIG-BEGIN\n{text}\nHAIKU-CONFIG-END");
+        }
+        assert_eq!(config["config"]["Shell"], serde_json::json!(["/boot/system/bin/sh", "-c"]), "{text}");
+        assert_eq!(image.manifest.layers.len(), 3);
     }
 }
