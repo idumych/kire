@@ -508,6 +508,87 @@ def test_build():
     expect(b"No such file" in out and b"z\nx\n" in out, "built image: %r" % out, vm)
 
 
+def feature_layers():
+    """Two hand-made layers covering what alpine does not: long names, pax
+    xattrs, ownership, setuid, devices, fifos, hard links, whiteouts across
+    layers, opaque dirs, an absolute symlink; layer 1 plain, layer 2 gzip."""
+    def ti(name, type_=tarfile.REGTYPE, **kw):
+        t = tarfile.TarInfo(name)
+        t.type = type_
+        t.mode = kw.pop("mode", 0o644)
+        for k, v in kw.items():
+            setattr(t, k, v)
+        return t
+
+    long = "feat/" + "L" * 150
+    b1 = io.BytesIO()
+    with tarfile.open(fileobj=b1, mode="w", format=tarfile.PAX_FORMAT) as t:
+        t.addfile(ti("feat/", tarfile.DIRTYPE, mode=0o750, uid=1000, gid=2000))
+        t.addfile(ti(long, size=4), io.BytesIO(b"long"))
+        x = ti("feat/x", size=2, mode=0o4755)
+        x.pax_headers = {"SCHILY.xattr.user.kire": "hello", "SCHILY.xattr.trusted.kire": "t"}
+        t.addfile(x, io.BytesIO(b"x\n"))
+        t.addfile(ti("feat/hard", tarfile.LNKTYPE, linkname="feat/x"))
+        t.addfile(ti("feat/null", tarfile.CHRTYPE, mode=0o666, devmajor=1, devminor=3))
+        t.addfile(ti("feat/blk", tarfile.BLKTYPE, mode=0o660, devmajor=7, devminor=0))
+        t.addfile(ti("feat/fifo", tarfile.FIFOTYPE))
+        t.addfile(ti("feat/abs", tarfile.SYMTYPE, linkname="/etc/os-release"))
+        t.addfile(ti("opt/", tarfile.DIRTYPE, mode=0o755))
+        t.addfile(ti("opt/a", size=0))
+    b2 = io.BytesIO()
+    with tarfile.open(fileobj=b2, mode="w", format=tarfile.GNU_FORMAT) as t:
+        t.addfile(ti("feat/.wh.fifo", size=0))
+        t.addfile(ti("opt/b", size=0))
+        t.addfile(ti("opt/.wh..wh..opq", size=0))
+    p1 = os.path.join(ARGS.work, "feat1.tar")
+    p2 = os.path.join(ARGS.work, "feat2.tar.gz")
+    with open(p1, "wb") as f:
+        f.write(b1.getvalue())
+    with open(p2, "wb") as f:
+        f.write(gzip.compress(b2.getvalue()))
+    return long, p1, p2
+
+
+def test_unpack_features():
+    long, p1, p2 = feature_layers()
+    alpine, media = fetch_alpine().split("\n")
+    img = os.path.join(ARGS.work, "feat.img")
+    if os.path.exists(img):
+        os.unlink(img)
+    make_disk(img, 64 << 30)
+    vm = VM("feat-unpack", {"mode": "unpack", "layers": [
+        {"dev": "vdc", "media_type": media},
+        {"dev": "vdd", "media_type": "application/vnd.oci.image.layer.v1.tar"},
+        {"dev": "vde", "media_type": "application/vnd.oci.image.layer.v1.tar+gzip"}]},
+        [(img, disk_fmt(), False), (alpine, "raw", True), (p1, "raw", True), (p2, "raw", True)],
+        network=False)
+    vm.wait_type("done")
+    vm.finish()
+    disk = os.path.join(ARGS.work, "feat-run.disk")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    make_disk(disk, 4 << 30, backing=img)
+    vm = VM("feat-run", run_cfg(["/bin/sh", "-c",
+        "cd /feat && stat -c '%n %u:%g %a %F %t,%T %h' . x hard null blk; "
+        "ls fifo 2>&1; ls /opt; cat /" + long + "; readlink abs"]), [(disk, disk_fmt(), False)])
+    exit_code(vm)
+    vm.finish()
+    out = vm.out["stdout"].decode()
+    want = [". 1000:2000 750 directory 0,0 2",
+            "x 0:0 4755 regular file 0,0 2",
+            "hard 0:0 4755 regular file 0,0 2",
+            "null 0:0 666 character special file 1,3 1",
+            "blk 0:0 660 block special file 7,0 1",
+            "No such file or directory", "b\nlong/etc/os-release"]
+    for w in want:
+        expect(w in out, "%r not in:\n%s" % (w, out), vm)
+    if not have_qemu_img() and shutil.which("debugfs"):
+        ea = subprocess.run(["debugfs", "-R", "ea_list /feat/x", img], capture_output=True, text=True).stdout
+        expect("user.kire" in ea and "hello" in ea and "trusted.kire" in ea, "xattrs: %r" % ea)
+    else:
+        log("   (xattrs not checked: needs a raw image and debugfs)")
+
+
 def test_persist():
     """Changes in a container disk survive a second boot of the same disk."""
     disk = container_disk("persist")
@@ -528,7 +609,7 @@ def test_orphans():
     expect(code == 4 and vm.out["stdout"] == b"started\n", "orphans: %r %r" % (code, vm.out), vm)
 
 
-TESTS = ["unpack", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
+TESTS = ["unpack", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
          "stdin", "exec_and_signal", "volumes", "build", "persist", "orphans"]
 
 
