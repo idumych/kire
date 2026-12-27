@@ -13,6 +13,7 @@ mod rootfs;
 mod runtime;
 mod store;
 mod util;
+mod vmvol;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
