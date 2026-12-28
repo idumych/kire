@@ -38,7 +38,14 @@ pub fn create(
     dir: &Path,
 ) -> Result<ContainerState> {
     let arch = vm::linux_image_arch(&image.config)?;
-    crate::vmvol::require_readonly(&options.mounts)?;
+    if options.mounts.iter().any(|mount| !mount.readonly) {
+        // Checked again at each start (QEMU or the kit may change).
+        let sharing = vm::volume_sharing(
+            &vm::require_qemu(arch)?,
+            &vm::ensure_kit(store, arch)?.version,
+        );
+        crate::vmvol::require_shareable(&options.mounts, &sharing)?;
+    }
     let settings_in = &options.vm;
     let network = settings_in.network.clone().unwrap_or_else(|| "user".into());
     if network != "user" && network != "none" {
@@ -127,8 +134,8 @@ pub fn create(
         },
         "hostname": hostname,
         "mounts": options.mounts.iter().map(|m| json!({
-            "destination": m.target, "type": "copy", "source": m.source,
-            "options": ["ro"],
+            "destination": m.target, "type": "volume", "source": m.source,
+            "options": [if m.readonly { "ro" } else { "rw" }],
         })).collect::<Vec<_>>(),
         "annotations": {
             "org.kire.image": image.digest,
@@ -322,6 +329,7 @@ fn unpack_layers(
             readonly: false,
         },
         extra,
+        shares: Vec::new(),
         config,
         ports: None,
         work_dir: work.0.clone(),
@@ -355,6 +363,7 @@ pub fn run_foreground(
         cpus: vm::DEFAULT_CPUS,
         vda,
         extra,
+        shares: Vec::new(),
         config: config.clone(),
         ports: Some(Vec::new()),
         work_dir: work.0.clone(),
@@ -606,7 +615,7 @@ fn run_container_inner(
         Relay::Terminal { interactive, .. } => interactive,
         Relay::Quiet => false,
     };
-    let (extra, volume_entries) = match volume_drives(store, dir, &state.mounts, 2) {
+    let (extra, shares, volume_entries) = match volume_drives(store, arch, dir, &state.mounts, 2) {
         Ok(drives) => drives,
         Err(err) => {
             // Don't leave half-written volume disks behind.
@@ -641,6 +650,7 @@ fn run_container_inner(
             readonly: false,
         },
         extra,
+        shares,
         config,
         ports: (settings.network == "user").then(|| settings.ports.clone()),
         work_dir: dir.to_path_buf(),
@@ -660,7 +670,7 @@ fn run_container_inner(
         container::save_state(dir, &s)
     });
     *state = state_cell.into_inner().unwrap();
-    // Volumes are read-only: their disks are just copies.
+    // Volume disks are read-only copies; shared volumes need nothing.
     let _ = fs::remove_dir_all(dir.join("vol"));
     Ok(match outcome? {
         Outcome::Exit(code) => (code, None),
@@ -670,27 +680,38 @@ fn run_container_inner(
     })
 }
 
-/// -v for Linux containers: read-only tar disks (see vmvol.rs).
+/// -v for Linux containers: 9p shares, or read-only tar disks without 9p
+/// (see vmvol.rs).
 fn volume_drives(
     store: &Store,
+    arch: Arch,
     dir: &Path,
     mounts: &[MountSpec],
     first_dev: usize,
-) -> Result<(Vec<Drive>, Vec<Value>)> {
-    let volumes = crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev, &store.root)?;
-    Ok(volumes
-        .iter()
-        .map(|v| {
-            (
-                Drive {
-                    path: v.disk.clone(),
-                    format: "raw",
-                    readonly: true,
-                },
-                v.config_entry(),
-            )
-        })
-        .unzip())
+) -> Result<(Vec<Drive>, Vec<vm::Share>, Vec<Value>)> {
+    if mounts.is_empty() {
+        return Ok(Default::default());
+    }
+    let sharing = vm::volume_sharing(
+        &vm::require_qemu(arch)?,
+        &vm::ensure_kit(store, arch)?.version,
+    );
+    let volumes =
+        crate::vmvol::prepare_volumes(&dir.join("vol"), mounts, first_dev, &store.root, &sharing)?;
+    let mut drives = Vec::new();
+    let mut shares = Vec::new();
+    for volume in &volumes {
+        match &volume.kind {
+            crate::vmvol::VolumeKind::Tar { disk, .. } => drives.push(Drive {
+                path: disk.clone(),
+                format: "raw",
+                readonly: true,
+            }),
+            crate::vmvol::VolumeKind::NineP { .. } => shares.extend(volume.share()),
+        }
+    }
+    let entries = volumes.iter().map(|v| v.config_entry()).collect();
+    Ok((drives, shares, entries))
 }
 
 /// `kire stop` for a Linux container: ask init to signal the command, kill
@@ -941,6 +962,8 @@ pub struct Launch {
     pub vda: Drive,
     /// vdc… (vdb is the config block, added by run_vm).
     pub extra: Vec<Drive>,
+    /// Host folders exported over 9p.
+    pub shares: Vec<vm::Share>,
     pub config: Value,
     /// None: no network.
     pub ports: Option<Vec<PortMap>>,
@@ -1039,6 +1062,7 @@ fn run_vm_tracked(
         kernel: kit.kernel.clone(),
         initramfs: kit.initramfs.clone(),
         drives,
+        shares: launch.shares.clone(),
         sock_dir: launch.run_dir.clone(),
         console_log: vm_log.clone(),
         ports: launch.ports.clone(),

@@ -68,9 +68,10 @@ def config_block(path, cfg):
 
 class VM:
     """One QEMU run. disks: list of (path, format, readonly) for vda, vdc…
-    (vdb, the config block, is inserted automatically)."""
+    (vdb, the config block, is inserted automatically). shares: list of
+    (tag, host dir, readonly) exported over virtio-9p, as kire does."""
 
-    def __init__(self, name, cfg, disks, network=True, tty=False):
+    def __init__(self, name, cfg, disks, network=True, tty=False, shares=()):
         self.dir = os.path.join(ARGS.work, "run", name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
@@ -90,6 +91,11 @@ class VM:
             if ro:
                 opt += ",readonly=on"
             cmd += ["-drive", opt, "-device", "virtio-blk-pci,drive=" + d]
+        for i, (tag, path, ro) in enumerate(shares):
+            fsdev = "local,id=fs%d,path=%s,security_model=none,multidevs=remap" % (i, path)
+            if ro:
+                fsdev += ",readonly=on"
+            cmd += ["-fsdev", fsdev, "-device", "virtio-9p-pci,fsdev=fs%d,mount_tag=%s" % (i, tag)]
         cmd += ["-device", "virtio-serial-pci"]
         self.socks = {}
         for port in ["ctl", "stdout", "stderr", "stdin"]:
@@ -404,11 +410,11 @@ def run_cfg(argv, **kw):
     return cfg
 
 
-def run(name, argv, extra_disks=(), **kw):
+def run(name, argv, extra_disks=(), shares=(), **kw):
     cfg = run_cfg(argv, **kw)
     disk = container_disk(name)
     return VM(name, cfg, [(disk, disk_fmt(), False)] + list(extra_disks),
-              network=cfg["network"] == "user")
+              network=cfg["network"] == "user", shares=shares)
 
 
 # --- tests -------------------------------------------------------------------
@@ -652,6 +658,55 @@ def test_volumes():
            "volumes: %r %r" % (vm.out, code), vm)
 
 
+def test_volumes_9p():
+    """Live volumes: QEMU exports host folders over 9p; writes land on the
+    host, ro stays ro, symlinks made in the guest resolve in the guest."""
+    base = os.path.join(ARGS.work, "9p")
+    shutil.rmtree(base, ignore_errors=True)
+    rw, ro, outside = (os.path.join(base, n) for n in ("rw", "ro", "outside"))
+    for d in (rw, ro, outside):
+        os.makedirs(d)
+    with open(os.path.join(rw, "in"), "w") as f:
+        f.write("from host\n")
+    with open(os.path.join(ro, "r"), "w") as f:
+        f.write("ro\n")
+    with open(os.path.join(outside, "secret"), "w") as f:
+        f.write("secret\n")
+    vm = run("vol9p", ["/bin/sh", "-c",
+                       "cat /work/in /ro/r; echo out > /work/new; mkdir /work/d; "
+                       "chmod 755 /work/new; touch /ro/x 2>/dev/null && echo ro-writable; "
+                       "ln -s / /work/root; ln -s ../.. /work/up; "
+                       "echo esc > /work/root/escaped; echo esc > /work/up/escaped2; "
+                       "cat /work/up/outside/secret 2>/dev/null && echo escaped; "
+                       "grep ' /work 9p ' /proc/mounts | grep -q rw, && "
+                       "grep ' /ro 9p ' /proc/mounts | grep -q ro, && echo mounts-ok"],
+             shares=[("kirevol0", rw, False), ("kirevol1", ro, True)],
+             volumes=[{"kind": "9p", "tag": "kirevol0", "dev": "9p-volume-needs-vm-kit-3",
+                       "target": "/work", "readonly": False},
+                      {"kind": "9p", "tag": "kirevol1", "dev": "9p-volume-needs-vm-kit-3",
+                       "target": "/ro", "readonly": True}])
+    code = exit_code(vm)
+    vm.finish()
+    expect(code == 0 and vm.out["stdout"] == b"from host\nro\nmounts-ok\n",
+           "volumes_9p: %r %r" % (vm.out, code), vm)
+    with open(os.path.join(rw, "new")) as f:
+        expect(f.read() == "out\n", "new file on the host", vm)
+    st = os.stat(os.path.join(rw, "new"))
+    expect(st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o755,
+           "owner/mode on the host: %d %o" % (st.st_uid, st.st_mode), vm)
+    expect(os.path.isdir(os.path.join(rw, "d")), "mkdir on the host", vm)
+    expect(sorted(os.listdir(ro)) == ["r"], "ro share written: %r" % os.listdir(ro), vm)
+    expect(sorted(os.listdir(outside)) == ["secret"] and sorted(os.listdir(base)) == ["outside", "ro", "rw"],
+           "write outside the share: %r %r" % (os.listdir(outside), os.listdir(base)), vm)
+    # A kind this init doesn't know fails clearly instead of mounting something.
+    vm = run("vol9p-kind", ["/bin/true"],
+             volumes=[{"kind": "virtiofs", "tag": "x", "target": "/work", "readonly": False}])
+    m = vm.wait_type("exit")
+    vm.finish()
+    expect(m["t"] == "error" and "not supported by this VM kit" in m.get("msg", ""),
+           "unknown volume kind: %r" % m, vm)
+
+
 def test_build():
     layer = os.path.join(ARGS.work, "layer.raw")
     scratch = os.path.join(ARGS.work, "scratch.disk")
@@ -810,7 +865,7 @@ def test_orphans():
 
 
 TESTS = ["unpack", "unpack_nomkfs", "unpack_features", "basic", "notfound", "tty", "tty_input", "user", "network", "network_none",
-         "stdin", "stdin_bytes", "exec_and_signal", "build_noop_and_workdir", "volumes", "build", "persist", "orphans", "python_image", "debian_image",
+         "stdin", "stdin_bytes", "exec_and_signal", "build_noop_and_workdir", "volumes", "volumes_9p", "build", "persist", "orphans", "python_image", "debian_image",
          "debian_symlinks", "unpack_bad_gzip", "unpack_uuid"]
 
 

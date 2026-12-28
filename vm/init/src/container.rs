@@ -769,15 +769,38 @@ fn setup_etc(root: &Path, cfg: &Value, hostname: &str, stubs: &mut HashSet<Vec<u
     Ok(())
 }
 
-/// Volumes are read-only copies of host folders: a tar on `dev`, unpacked
-/// into a tmpfs at `target` and mounted read-only. Nothing is written back.
+/// 9p mount options for live volumes (see the design doc, "Volumes").
+const NINEP_OPTS: &str = "trans=virtio,version=9p2000.L,msize=512000,cache=mmap,access=client";
+
+/// Volumes, in two kinds. `"kind":"9p"`: the host folder itself, shared by
+/// QEMU under mount tag `tag`, mounted at `target` (read-only if
+/// `readonly`). No kind (or `"tar"`): a read-only copy, a tar on `dev`
+/// unpacked into a tmpfs at `target` and mounted read-only; nothing is
+/// written back. Any other kind is refused.
 fn setup_volumes(root: &Path, cfg: &Value, stubs: &mut HashSet<Vec<u8>>) -> R<()> {
     for v in cfg.get("volumes").and_then(Value::as_arr).unwrap_or(&[]) {
         let target = v.str_of("target").to_string();
+        let kind = v.str_of("kind");
+        if !matches!(kind, "" | "tar" | "9p") {
+            return Err(Fail::other(format!(
+                "volume {}: kind {:?} is not supported by this VM kit",
+                target, kind
+            )));
+        }
         let rel = layer::clean(target.as_bytes())
             .ok_or_else(|| Fail::other(format!("bad volume target {}", target)))?;
         let rel = String::from_utf8_lossy(&rel).into_owned();
         let path = ensure(root, &rel, true, stubs)?;
+        if kind == "9p" {
+            let flags = if v.bool_of("readonly") {
+                libc::MS_RDONLY
+            } else {
+                0
+            };
+            sys::mount(v.str_of("tag"), &path, "9p", flags, NINEP_OPTS)
+                .map_err(|e| Fail::other(format!("volume {}: {}", target, e)))?;
+            continue;
+        }
         sys::mount("kirevol", &path, "tmpfs", 0, "mode=755")?;
         let dev = format!("/dev/{}", v.str_of("dev"));
         let f = File::open(&dev)
