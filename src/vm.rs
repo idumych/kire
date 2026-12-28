@@ -15,11 +15,11 @@ use crate::util;
 
 /// Release number of the VM kit this kire uses (release `vmkit-<N>` under
 /// [`VMKIT_URL_BASE`]).
-pub const VMKIT_VERSION: u32 = 2;
+pub const VMKIT_VERSION: u32 = 3;
 const VMKIT_SHA256_X86_64: &str =
-    "da4affdd0c741c007dc42fa15777ad8a8f4733d6abac2263b4910ef113bfe71e";
+    "611f67e2319208a2c8fd3a6bd0308753de81bfa9461d7c6aed135440c67cf71c";
 const VMKIT_SHA256_AARCH64: &str =
-    "1b23efd2f733c7253dcded259effef70b71906dd92de3de01ab9894239a32e41";
+    "73ca9e59f58c58a125661ac5c003dedccd8874d34f3f58d65e3884d97341efb9";
 /// Where the `vmkit-<N>` releases live. `KIRE_VMKIT_URL` overrides it (a
 /// mirror); the checksums above are checked either way.
 const VMKIT_URL_BASE: &str = "https://github.com/idumych/kire/releases/download";
@@ -1054,7 +1054,6 @@ mod tests {
     /// The kit this kire pins must be the one vm/ builds: bump VMKIT_VERSION
     /// and the checksums when vm/VERSION changes and its release is out.
     #[test]
-    #[ignore = "vm/VERSION is 3 (9p volumes) until the vmkit-3 release is pinned"]
     fn pinned_kit_version_matches_vm_version() {
         assert_eq!(
             VMKIT_VERSION.to_string(),
