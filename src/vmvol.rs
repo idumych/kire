@@ -13,8 +13,10 @@
 //!   read-only. Nothing is copied back. Read-write volumes are refused.
 //!
 //! kire's store is never shared: a volume inside it is refused; a volume
-//! containing it is refused read-write and shared read-only (live) or packed
-//! without it (copy).
+//! containing it is refused read-write and, read-only, always copied
+//! (packed without the store), even when the others are live.
+//! A source that no longer resolves to itself (a path component was
+//! replaced by a symlink since create) is refused.
 //!
 //! API used by the launcher (src/vmrun.rs):
 //!
@@ -151,6 +153,19 @@ pub fn prepare_volumes(
     for (i, mount) in mounts.iter().enumerate() {
         let host = fs::canonicalize(&mount.source)
             .with_context(|| format!("volume source does not exist: {}", mount.source))?;
+        // Sources are stored canonical at create. A path that now resolves
+        // elsewhere had a component replaced by a symlink, possibly by a
+        // container through another (live, read-write) volume: following
+        // it could export any folder of the user.
+        if host != Path::new(&mount.source) {
+            bail!(
+                "volume source {} now resolves to {} (a part of the path was \
+                 replaced by a symlink); refusing to share it. Recreate the \
+                 container if that is intended",
+                mount.source,
+                host.display()
+            );
+        }
         if !host.is_dir() {
             bail!(
                 "volumes of Linux containers must be directories: {}",
@@ -182,18 +197,24 @@ pub fn prepare_volumes(
             },
         });
     }
-    if *sharing == Sharing::Live {
-        return Ok(volumes);
-    }
-    fs::create_dir_all(work_dir).with_context(|| format!("creating {}", work_dir.display()))?;
+    // Copied: everything without 9p, and with 9p a (read-only) volume that
+    // contains the store, which is packed without it: shared live, the
+    // container could read other containers' disks and settings.
+    let live = *sharing == Sharing::Live;
+    let mut next_dev = first_dev;
     for (i, volume) in volumes.iter_mut().enumerate() {
+        if live && !store.starts_with(&volume.host) {
+            continue;
+        }
+        fs::create_dir_all(work_dir).with_context(|| format!("creating {}", work_dir.display()))?;
         let disk = work_dir.join(format!("vol{i}.raw"));
         write_volume_disk(&volume.host, &disk, Some(&store))
             .with_context(|| format!("packing volume {}", volume.host.display()))?;
         volume.kind = VolumeKind::Tar {
             disk,
-            dev: dev_name(first_dev + i),
+            dev: dev_name(next_dev),
         };
+        next_dev += 1;
     }
     Ok(volumes)
 }
@@ -425,11 +446,13 @@ mod tests {
     }
 
     #[test]
-    fn live_volume_containing_the_store_must_be_read_only() {
+    fn live_volume_containing_the_store_is_copied_without_it() {
         let home = temp_dir("livehome");
+        fs::write(home.join("notes.txt"), b"x").unwrap();
         let store = home.join("store");
-        fs::create_dir_all(&store).unwrap();
-        let work = home.join("work");
+        let work = store.join("containers/c1/vol");
+        fs::create_dir_all(&work).unwrap();
+        let other = temp_dir("liveother");
         let err = prepare_volumes(
             &work,
             &[mount(&home, "/h", false)],
@@ -442,16 +465,47 @@ mod tests {
             format!("{err:#}").contains("contains kire's store"),
             "{err:#}"
         );
-        // Read-only it is shared (the guest can't change anything).
-        let vols = prepare_volumes(
-            &work,
-            &[mount(&home, "/h", true)],
-            2,
-            &store,
-            &Sharing::Live,
-        )
-        .unwrap();
-        assert!(vols[0].share().unwrap().readonly);
+        // Read-only it is a copy without the store; the others stay live.
+        let mounts = [mount(&other, "/o", false), mount(&home, "/h", true)];
+        let vols = prepare_volumes(&work, &mounts, 2, &store, &Sharing::Live).unwrap();
+        assert!(vols[0].share().is_some());
+        let VolumeKind::Tar { disk, dev } = &vols[1].kind else {
+            panic!("{:?}", vols[1].kind)
+        };
+        assert_eq!(dev, "vdc");
+        let names: Vec<String> = entry_names(disk).into_iter().map(|e| e.0).collect();
+        assert_eq!(names, vec!["notes.txt"]);
         fs::remove_dir_all(&home).ok();
+        fs::remove_dir_all(&other).ok();
+    }
+
+    #[test]
+    fn source_replaced_by_a_symlink_is_refused() {
+        // -v proj:/src -v proj/out:/out; the container swaps /src/out for a
+        // symlink to another host folder.
+        let proj = temp_dir("swap");
+        let elsewhere = temp_dir("swapelse");
+        fs::create_dir(proj.join("out")).unwrap();
+        let mounts = [
+            mount(&proj, "/src", false),
+            mount(&proj.join("out"), "/out", false),
+        ];
+        let work = temp_dir("swapwork");
+        prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent"), &Sharing::Live).unwrap();
+        fs::remove_dir(proj.join("out")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, proj.join("out")).unwrap();
+        for sharing in [Sharing::Live, copy()] {
+            let ro = [mount(&proj.join("out"), "/out", true)];
+            let err =
+                prepare_volumes(&work, &ro, 2, Path::new("/nonexistent"), &sharing).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("now resolves to") && msg.contains("swapelse"),
+                "{msg}"
+            );
+        }
+        fs::remove_dir_all(&proj).ok();
+        fs::remove_dir_all(&elsewhere).ok();
+        fs::remove_dir_all(&work).ok();
     }
 }

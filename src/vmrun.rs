@@ -38,6 +38,13 @@ pub fn create(
     dir: &Path,
 ) -> Result<ContainerState> {
     let arch = vm::linux_image_arch(&image.config)?;
+    if options.mounts.len() > vm::MAX_SHARES {
+        bail!(
+            "too many volumes for a Linux container ({} > {})",
+            options.mounts.len(),
+            vm::MAX_SHARES
+        );
+    }
     if options.mounts.iter().any(|mount| !mount.readonly) {
         // Checked again at each start (QEMU or the kit may change).
         let sharing = vm::volume_sharing(
@@ -714,8 +721,13 @@ fn volume_drives(
     Ok((drives, shares, entries))
 }
 
-/// `kire stop` for a Linux container: ask init to signal the command, kill
-/// QEMU after the timeout, then wait for the supervisor to save the final
+/// How long `stop` gives init, after the timeout, to kill the command, sync
+/// and power off before it kills QEMU.
+const GRACEFUL_KILL: Duration = Duration::from_secs(3);
+
+/// `kire stop` for a Linux container: ask init to signal the command, after
+/// the timeout to kill it (init then syncs and powers off), kill QEMU
+/// [`GRACEFUL_KILL`] later, then wait for the supervisor to save the final
 /// state.
 pub fn stop(
     store: &Store,
@@ -727,6 +739,7 @@ pub fn stop(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut signalled = 0;
     let mut killed: Option<Instant> = None;
+    let mut graceful: Option<Instant> = None;
     let mut waiting_since: Option<Instant> = None;
     let mut told = false;
     let _lock = loop {
@@ -738,7 +751,17 @@ pub fn stop(
                 signalled = current.pid;
             }
             match killed {
-                None if Instant::now() >= deadline => {
+                // At the deadline, first have init kill the command: it then
+                // syncs (write-back of live volumes) and powers off. QEMU
+                // itself is killed only if that doesn't end it soon.
+                None if Instant::now() >= deadline && graceful.is_none() => {
+                    let kill = json!({"t": "signal", "sig": libc::SIGKILL});
+                    graceful = Some(Instant::now());
+                    if api_send(store, &current.id, &kill).is_err() {
+                        graceful = Instant::now().checked_sub(GRACEFUL_KILL);
+                    }
+                }
+                None if graceful.is_some_and(|at| at.elapsed() >= GRACEFUL_KILL) => {
                     let _ = util::signal_pid(current.pid, libc::SIGKILL);
                     killed = Some(Instant::now());
                 }
@@ -776,7 +799,7 @@ pub fn stop(
     current.pid = 0;
     current.pgid = 0;
     current.supervisor_pid = 0;
-    if killed.is_some() {
+    if killed.is_some() || graceful.is_some() {
         current.exit_code = Some(137);
     } else if current.exit_code.is_none() {
         current.exit_code = Some(143);

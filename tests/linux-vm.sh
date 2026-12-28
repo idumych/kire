@@ -66,7 +66,7 @@ check_fail() {
 }
 
 cleanup() {
-	for c in kt-detach kt-web kt-m1 kt-m2 kt-vol; do "$K" rm -f "$c" >/dev/null 2>&1; done
+	for c in kt-detach kt-web kt-m1 kt-m2 kt-vol kt-swap; do "$K" rm -f "$c" >/dev/null 2>&1; done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -209,8 +209,6 @@ if want vol; then
 	check_fail vol.copy-rw-refused env KIRE_VM_9P=0 timeout -s KILL "$TO" "$K" run --rm -v "$V:/data" "$ALPINE" true
 	grep -q "needs a QEMU with 9p (virtfs) support" "$LOG" && ok vol.copy-rw-refused-message || ko vol.copy-rw-refused-message "$(cat "$LOG")"
 	check vol.copy-ro-read "in-ro" env KIRE_VM_9P=0 timeout -s KILL "$TO" "$K" run --rm -v "$V:/data:ro" "$ALPINE" cat /data/a.txt
-	# A read-write volume containing kire's store is refused either way.
-	check_fail vol.rw-store-refused kire run --rm -v "$(dirname "$KIRE_ROOT"):/data" "$ALPINE" true
 	if "$K" info 2>/dev/null | grep -q 'Volumes: *live'; then
 		L=$WORK/live; mkdir -p "$L"; echo host > "$L/h.txt"
 		check vol.rw-read-write "host" kire run --rm -v "$L:/data" "$ALPINE" sh -c 'cat /data/h.txt; echo from-container > /data/c.txt; mkdir /data/d; echo "#!/bin/sh" > /data/d/run.sh; chmod 755 /data/d/run.sh'
@@ -230,6 +228,28 @@ if want vol; then
 		echo secret > "$WORK/outside.txt"
 		check vol.rw-symlink-escape "blocked" kire run --rm -v "$L:/data" "$ALPINE" sh -c "ln -s / /data/root; ln -s ../.. /data/up; echo x > /data/up/escaped; echo x > /data/root/escaped2; cat /data/up/$(basename "$WORK")/outside.txt /data/../outside.txt 2>/dev/null || echo blocked"
 		[ ! -e "$WORK/escaped" ] && [ ! -e "$(dirname "$WORK")/escaped" ] && [ ! -e /escaped2 ] && ok vol.rw-symlink-no-write || ko vol.rw-symlink-no-write "a write went outside $L"
+		# A source swapped for a symlink (through another rw volume) is refused
+		# at the next start instead of exporting where the symlink points.
+		mkdir -p "$L/out" "$WORK/secret"; echo secret > "$WORK/secret/s.txt"
+		if kire run --name kt-swap -v "$L:/src" -v "$L/out:/out" "$ALPINE" sh -c "umount /out && rmdir /src/out && ln -s $WORK/secret /src/out" >"$LOG" 2>&1 && [ -L "$L/out" ]; then
+			kire start kt-swap >"$LOG" 2>&1; sleep 2
+			"$K" inspect kt-swap >>"$LOG" 2>&1
+			grep -q "now resolves to" "$LOG" && ok vol.rw-symlink-swap-refused || ko vol.rw-symlink-swap-refused "the start didn't refuse the swapped source"
+		else
+			ko vol.rw-symlink-swap-refused "couldn't swap /src/out for a symlink"
+		fi
+		"$K" rm -f kt-swap >/dev/null 2>&1; rm -f "$L/out"
+		# kire's store: refused read-write, copied without it read-only (a
+		# small store of its own, so the folder holding it is small).
+		SP=$(mktemp -d /tmp/kt-sp.XXXXXX); echo near > "$SP/near.txt" # short: socket paths
+		if KIRE_ROOT=$SP/store timeout -s KILL "$TO" "$K" pull "$ALPINE" >"$LOG" 2>&1; then
+			check_fail vol.rw-store-refused env KIRE_ROOT="$SP/store" timeout -s KILL "$TO" "$K" run --rm -v "$SP:/data" "$ALPINE" true
+			grep -q "contains kire's store" "$LOG" && ok vol.rw-store-refused-message || ko vol.rw-store-refused-message "$(cat "$LOG")"
+			check vol.ro-store-copied "near.txt tmpfs 1" env KIRE_ROOT="$SP/store" timeout -s KILL "$TO" "$K" run --rm -v "$SP:/data:ro" -v "$L:/live" "$ALPINE" sh -c 'echo $(ls /data) $(grep " /data " /proc/mounts | cut -d" " -f3) $(grep -c " /live 9p " /proc/mounts)'
+		else
+			ko vol.rw-store-refused "kire pull into a second store failed"
+		fi
+		rm -rf "$SP"
 		check vol.rw-ro-share "denied" kire run --rm -v "$L:/data:ro" "$ALPINE" sh -c 'echo x > /data/ro-new 2>/dev/null && echo written || echo denied'
 		# A build in a volume: untar, make, run; then a host edit is rebuilt.
 		BS=$WORK/bsrc; mkdir -p "$BS/hello"
@@ -247,6 +267,7 @@ if want vol; then
 		fi
 	else
 		sk vol.live "kire info: volumes are read-only copies here (QEMU without 9p, or an older VM kit)"
+		sk vol.rw-store-refused "the store rule for live volumes needs 9p"
 		check_fail vol.rw-refused kire run --rm -v "$V:/data" "$ALPINE" true
 		grep -q "needs a QEMU with 9p (virtfs) support" "$LOG" && ok vol.rw-refused-message || ko vol.rw-refused-message "$(cat "$LOG")"
 	fi

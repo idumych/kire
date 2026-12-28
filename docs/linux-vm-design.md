@@ -187,7 +187,8 @@ mounted. kire picks one of two ways at every start (`vm::volume_sharing`):
 **Live (9p)**, when QEMU can export a folder (its `-machine none -device
 help` lists `virtio-9p-pci`; about 20 ms, run at each start) and the kit
 can mount it (kit 3 or later, or a `KIRE_VMKIT` directory).
-`KIRE_VM_9P=0` turns it off (tests use it for the fallback). Every volume,
+`KIRE_VM_9P=0` (or `false`, `no`, `off`) turns it off (tests use it for
+the fallback). At most 24 volumes per container (checked at create). Every volume,
 `:ro` or not, is the host folder itself:
 
     -fsdev local,id=fsN,path=<canonical host dir>,security_model=none,multidevs=remap[,readonly=on]
@@ -221,8 +222,11 @@ see each other's writes, like Docker bind mounts.
   next open (measured: a host rewrite shows on the next `cat`; `cache=loose`
   never showed it). Writes reach the host
   when the file is closed or flushed, or within seconds by write-back; on a
-  normal exit init syncs before powering off, but a killed VM (`kire rm
-  -f`, `stop` past its timeout) loses data not yet written back.
+  normal exit init syncs before powering off. `kire stop` (and `rm -f`)
+  past its timeout first has init SIGKILL the command, so init still
+  syncs and powers off; only if the VM isn't gone 3 s later is QEMU
+  killed, and then (or if QEMU or the host dies) data not yet written back
+  is lost.
   `cache=none` had the same metadata cost and 5-10 times slower big-file
   I/O.
 - `msize=512000`: the largest message the 6.12 virtio transport takes (it
@@ -237,8 +241,22 @@ every path component below the shared folder without following symlinks,
 so the guest can't reach outside it; `readonly=on` makes QEMU refuse every
 write to a `:ro` volume. kire's store is never shared: a volume inside it is
 refused, and a volume containing it (`-v ~:/root`) is refused read-write
-(the container could rewrite kire's images and containers) and shared
-read-only.
+(the container could rewrite kire's images and containers); read-only it
+is copied like a volume without 9p, with the store left out (shared live,
+the container could read other containers' disks and settings), while the
+container's other volumes stay live.
+
+With `security_model=none` a symlink the guest makes is a real host
+symlink. Volume sources are stored canonical at create, and each start
+refuses a source that no longer resolves to itself ("now resolves to …"):
+otherwise, with `-v ~/proj:/src -v ~/proj/out:/out`, the container could
+replace `/src/out` with a symlink to `~/.ssh` and have the next start
+export that read-write. Within one VM this check is enough, so nested
+volumes are allowed: QEMU opens every export's folder when it starts,
+before the guest runs, and stays below that open folder. **Known gap:**
+another *running* container with a read-write share of a parent folder can
+swap a component between kire's check and QEMU's open of the folder (a
+window of well under a second at start).
 
 Cost (x86_64 KVM, host folder on tmpfs, 1 GiB guest): a 512 MiB file is
 written in ~0.3-0.6 s and read in ~0.3 s, as on the container's ext4. Small
@@ -413,6 +431,10 @@ init `log` messages), `logs/qemu.log` (QEMU's own output), `logs/stdio.log`
 
 ## Limits (documented, not bugs)
 
+- A running container with a read-write volume can, in the instant
+  another container starts, swap a sub-folder that the other container
+  shares for a symlink elsewhere (see "Volumes"); sharing a folder
+  read-write gives the container that much power over its sub-folders.
 - `-v` is live only where QEMU has 9p (virtfs): today's Renku QEMU has
   not, so there volumes are read-only copies packed at start, and
   read-write volumes are refused. In live volumes, `chown` to another owner

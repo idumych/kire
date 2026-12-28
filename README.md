@@ -71,9 +71,10 @@ machine, started with QEMU.
   and host edits show up in the running container. Without 9p (Renku's
   QEMU today) only `-v HOST:CONTAINER:ro` works: the folder is copied into
   the VM at start and mounted read-only, and a `-v` without `:ro` is
-  refused. kire picks at each start; `KIRE_VM_9P=0` forces the copy. kire's
-  store is never shared or copied into a volume (a read-write volume
-  containing it is refused).
+  refused. kire picks at each start; `KIRE_VM_9P=0` (or `off`) forces the
+  copy. kire's store is never shared or copied into a volume (a read-write
+  volume containing it is refused; a read-only one is always copied,
+  without the store).
 - **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
   `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
   overlay; the changes come back as an OCI layer. The result is a normal

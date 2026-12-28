@@ -223,11 +223,14 @@ fn lists_9p(device_help: &str) -> bool {
 }
 
 /// Whether this start can share volumes live (9p), or why not.
-/// `KIRE_VM_9P=0` turns live sharing off (read-only copies only).
+/// `KIRE_VM_9P=0` (or false, no, off) turns live sharing off (read-only
+/// copies only).
 pub fn volume_sharing(qemu: &Path, kit_version: &str) -> crate::vmvol::Sharing {
     use crate::vmvol::Sharing;
-    if std::env::var("KIRE_VM_9P").is_ok_and(|value| value == "0") {
-        return Sharing::Copy("turned off by KIRE_VM_9P=0".into());
+    if let Ok(value) = std::env::var("KIRE_VM_9P") {
+        if is_off(&value) {
+            return Sharing::Copy(format!("turned off by KIRE_VM_9P={value}"));
+        }
     }
     if !kit_has_9p(kit_version) {
         return Sharing::Copy(format!(
@@ -238,6 +241,13 @@ pub fn volume_sharing(qemu: &Path, kit_version: &str) -> crate::vmvol::Sharing {
         return Sharing::Copy(format!("{} has no virtio-9p-pci device", qemu.display()));
     }
     Sharing::Live
+}
+
+/// 0, false, no or off, in any case.
+fn is_off(value: &str) -> bool {
+    ["0", "false", "no", "off"]
+        .iter()
+        .any(|off| value.trim().eq_ignore_ascii_case(off))
 }
 
 /// Kits from 3 on mount 9p volumes; a KIRE_VMKIT ("dev") kit is assumed to.
@@ -1162,6 +1172,12 @@ mod tests {
         assert!(kit_has_9p("dev"));
         assert!(kit_has_9p("3"));
         assert!(!kit_has_9p("2"));
+        for off in ["0", "false", "FALSE", "No", "off", " Off "] {
+            assert!(is_off(off), "{off}");
+        }
+        for on in ["1", "yes", "on", "", "offf"] {
+            assert!(!is_off(on), "{on}");
+        }
         // A QEMU that can't run has no 9p.
         assert!(!qemu_has_9p(Path::new("/nonexistent/qemu-system-x86_64")));
     }
