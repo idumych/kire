@@ -68,8 +68,10 @@ machine, started with QEMU.
 - **Volumes** (`src/vmvol.rs`): where QEMU has 9p (virtfs) support,
   `-v HOST:CONTAINER[:ro]` shares the host folder live, read-write or
   read-only: files the container writes are ordinary files of your user,
-  and host edits show up in the running container. Without 9p (Renku's
-  QEMU today) only `-v HOST:CONTAINER:ro` works: the folder is copied into
+  and host edits show up in the running container. Renku's packaged QEMU
+  doesn't have it yet; a patch that adds it is on the `qemu-9p-virtfs`
+  branch of github.com/idumych/RenkuOSPorts.
+  Without 9p only `-v HOST:CONTAINER:ro` works: the folder is copied into
   the VM at start and mounted read-only, and a `-v` without `:ro` is
   refused. kire picks at each start; `KIRE_VM_9P=0` (or `off`) forces the
   copy. kire's store is never shared or copied into a volume (a read-write
@@ -96,8 +98,9 @@ against pinned SHA-256 sums. `KIRE_VMKIT_URL=<base URL>` downloads from a
 mirror instead; `KIRE_VMKIT=<dir>` uses a local `kernel` + `initramfs.gz`.
 
 **Status:** work in progress. Tested end to end on Renku x86_64
-(hrev60072+4685, in a VM, under both NVMM and TCG; `tests/linux-vm.sh`, 73
-checks) and on a Linux host under KVM. Not yet tested: Renku on real
+(hrev60072+4685, in a VM; `tests/linux-vm.sh`, all 85 checks under NVMM
+with live 9p volumes using that patched QEMU, and earlier under TCG) and on a Linux
+host under KVM. Not yet tested: Renku on real
 hardware, aarch64, and `kire push` of a Linux image. The full design is in
 [docs/linux-vm-design.md](docs/linux-vm-design.md).
 
