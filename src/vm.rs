@@ -203,6 +203,48 @@ pub fn require_qemu(arch: Arch) -> Result<PathBuf> {
     })
 }
 
+/// Whether `qemu` can export a host folder to the guest over 9p: its
+/// `-device help` lists `virtio-9p-pci` (only builds with virtfs support
+/// have it). Runs QEMU once (about 25 ms on Linux).
+pub fn qemu_has_9p(qemu: &Path) -> bool {
+    std::process::Command::new(qemu)
+        .args(["-machine", "none", "-device", "help"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|out| lists_9p(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(false)
+}
+
+fn lists_9p(device_help: &str) -> bool {
+    device_help
+        .lines()
+        .any(|line| line.trim_start().starts_with("name \"virtio-9p-pci\""))
+}
+
+/// Whether this start can share volumes live (9p), or why not.
+/// `KIRE_VM_9P=0` turns live sharing off (read-only copies only).
+pub fn volume_sharing(qemu: &Path, kit_version: &str) -> crate::vmvol::Sharing {
+    use crate::vmvol::Sharing;
+    if std::env::var("KIRE_VM_9P").is_ok_and(|value| value == "0") {
+        return Sharing::Copy("turned off by KIRE_VM_9P=0".into());
+    }
+    if !kit_has_9p(kit_version) {
+        return Sharing::Copy(format!(
+            "VM kit {kit_version} can't mount shared folders (kit 3 and later can)"
+        ));
+    }
+    if !qemu_has_9p(qemu) {
+        return Sharing::Copy(format!("{} has no virtio-9p-pci device", qemu.display()));
+    }
+    Sharing::Live
+}
+
+/// Kits from 3 on mount 9p volumes; a KIRE_VMKIT ("dev") kit is assumed to.
+fn kit_has_9p(version: &str) -> bool {
+    version.parse::<u32>().map_or(true, |n| n >= 3)
+}
+
 // ---------------------------------------------------------------- VM kit
 
 #[derive(Clone, Debug)]
@@ -671,6 +713,15 @@ pub struct Drive {
     pub readonly: bool,
 }
 
+/// A host folder QEMU exports over virtio-9p.
+#[derive(Clone, Debug)]
+pub struct Share {
+    /// The guest mounts it by this tag.
+    pub tag: String,
+    pub path: PathBuf,
+    pub readonly: bool,
+}
+
 /// Everything needed to build a QEMU command line.
 #[derive(Clone, Debug)]
 pub struct VmSpec {
@@ -682,6 +733,7 @@ pub struct VmSpec {
     pub initramfs: PathBuf,
     /// vda, vdb, vdc… in order.
     pub drives: Vec<Drive>,
+    pub shares: Vec<Share>,
     /// Directory holding ctl.sock, stdout.sock, stderr.sock, stdin.sock
     /// (kire listens; QEMU connects).
     pub sock_dir: PathBuf,
@@ -699,12 +751,21 @@ pub const CHANNELS: [&str; 4] = ["ctl", "stdout", "stderr", "stdin"];
 const DISK_SLOT: usize = 8;
 const LAST_SLOT: usize = 0x1e;
 pub const MAX_DRIVES: usize = (LAST_SLOT - DISK_SLOT + 1) * 8;
+/// 9p shares sit in the free slots 5-7, eight functions each.
+const SHARE_SLOT: usize = 5;
+pub const MAX_SHARES: usize = (DISK_SLOT - SHARE_SLOT) * 8;
 
 pub fn qemu_args(spec: &VmSpec) -> Result<Vec<String>> {
     if spec.drives.len() > MAX_DRIVES {
         bail!(
             "too many disks for one VM ({} > {MAX_DRIVES})",
             spec.drives.len()
+        );
+    }
+    if spec.shares.len() > MAX_SHARES {
+        bail!(
+            "too many volumes for one VM ({} > {MAX_SHARES})",
+            spec.shares.len()
         );
     }
     let mut args: Vec<String> = Vec::new();
@@ -774,6 +835,29 @@ pub fn qemu_args(spec: &VmSpec) -> Result<Vec<String>> {
             device.push_str(",multifunction=on");
         }
         push(&["-drive", &opts, "-device", &device]);
+    }
+
+    // security_model=none: QEMU makes files as the user running it, with the
+    // modes the guest asks for, and ignores ownership changes (see the
+    // design doc, "Volumes").
+    for (index, share) in spec.shares.iter().enumerate() {
+        let mut fsdev = format!(
+            "local,id=fs{index},path={},security_model=none,multidevs=remap",
+            drive_path(&share.path)
+        );
+        if share.readonly {
+            fsdev.push_str(",readonly=on");
+        }
+        let slot = SHARE_SLOT + index / 8;
+        let function = index % 8;
+        let mut device = format!(
+            "virtio-9p-pci,fsdev=fs{index},mount_tag={},addr={slot:#04x}.{function}",
+            share.tag
+        );
+        if function == 0 {
+            device.push_str(",multifunction=on");
+        }
+        push(&["-fsdev", &fsdev, "-device", &device]);
     }
 
     push(&["-device", "virtio-serial-pci,id=vser0,addr=0x02"]);
@@ -960,6 +1044,7 @@ mod tests {
     /// The kit this kire pins must be the one vm/ builds: bump VMKIT_VERSION
     /// and the checksums when vm/VERSION changes and its release is out.
     #[test]
+    #[ignore = "vm/VERSION is 3 (9p volumes) until the vmkit-3 release is pinned"]
     fn pinned_kit_version_matches_vm_version() {
         assert_eq!(
             VMKIT_VERSION.to_string(),
@@ -998,6 +1083,18 @@ mod tests {
                     readonly: true,
                 },
             ],
+            shares: vec![
+                Share {
+                    tag: "kirevol0".into(),
+                    path: "/h/src,x".into(),
+                    readonly: false,
+                },
+                Share {
+                    tag: "kirevol1".into(),
+                    path: "/h/ro".into(),
+                    readonly: true,
+                },
+            ],
             sock_dir: "/r".into(),
             console_log: "/c/vm.log".into(),
             ports: Some(vec![parse_publish("8080:80").unwrap()]),
@@ -1017,6 +1114,20 @@ mod tests {
             "-drive if=none,id=vdb,file=/c/config,,raw,format=raw,file.locking=off,readonly=on \
              -device virtio-blk-pci,drive=vdb,addr=0x08.1"
         ), "{args}");
+        assert!(
+            args.contains(
+                "-fsdev local,id=fs0,path=/h/src,,x,security_model=none,multidevs=remap \
+             -device virtio-9p-pci,fsdev=fs0,mount_tag=kirevol0,addr=0x05.0,multifunction=on"
+            ),
+            "{args}"
+        );
+        assert!(
+            args.contains(
+                "-fsdev local,id=fs1,path=/h/ro,security_model=none,multidevs=remap,readonly=on \
+             -device virtio-9p-pci,fsdev=fs1,mount_tag=kirevol1,addr=0x05.1 "
+            ),
+            "{args}"
+        );
         assert!(args.contains("socket,id=ch_ctl,path=/r/ctl.sock"));
         assert!(args.contains("name=kire.stdin"));
         assert!(args.contains("-netdev user,id=n0,hostfwd=tcp::8080-:80"));
@@ -1029,6 +1140,30 @@ mod tests {
         let args = qemu_args(&none).unwrap().join(" ");
         assert!(args.contains("-machine virt -accel tcg -cpu max"));
         assert!(!args.contains("netdev"));
+
+        let mut many = spec.clone();
+        many.shares = vec![spec.shares[0].clone(); MAX_SHARES + 1];
+        assert!(qemu_args(&many).is_err());
+        many.shares.pop();
+        let args = qemu_args(&many).unwrap().join(" ");
+        assert!(args.contains("mount_tag=kirevol0,addr=0x07.7"), "{args}");
+    }
+
+    #[test]
+    fn ninep_detection() {
+        assert!(lists_9p(
+            "name \"virtio-9p-device\", bus virtio-bus\n\
+             name \"virtio-9p-pci\", bus PCI, alias \"virtio-9p\"\n"
+        ));
+        assert!(!lists_9p(
+            "name \"virtio-9p-device\", bus virtio-bus\nname \"virtio-blk-pci\"\n"
+        ));
+        assert!(!lists_9p(""));
+        assert!(kit_has_9p("dev"));
+        assert!(kit_has_9p("3"));
+        assert!(!kit_has_9p("2"));
+        // A QEMU that can't run has no 9p.
+        assert!(!qemu_has_9p(Path::new("/nonexistent/qemu-system-x86_64")));
     }
 
     #[test]

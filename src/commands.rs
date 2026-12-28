@@ -791,18 +791,32 @@ pub fn info(store: &Store) -> Result<()> {
     );
     match vm::Arch::host() {
         Some(arch) => {
-            let kit = match vm::local_kit(store, arch) {
+            let local = vm::local_kit(store, arch);
+            let kit_version = match &local {
+                Ok(Some(kit)) => kit.version.clone(),
+                _ => vm::VMKIT_VERSION.to_string(),
+            };
+            let kit = match local {
                 Ok(Some(kit)) => format!("{} ({})", kit.version, kit.dir.display()),
                 Ok(None) => format!("{} (not downloaded; kire vm fetch)", vm::VMKIT_VERSION),
                 Err(err) => format!("{err:#}"),
             };
-            let qemu = vm::find_qemu(arch)
+            let qemu_path = vm::find_qemu(arch);
+            let volumes = match &qemu_path {
+                Some(path) => match vm::volume_sharing(path, &kit_version) {
+                    crate::vmvol::Sharing::Live => "live (9p), read-write or :ro".to_string(),
+                    crate::vmvol::Sharing::Copy(why) => format!("read-only copies ({why})"),
+                },
+                None => "-".to_string(),
+            };
+            let qemu = qemu_path
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| format!("qemu-system-{} not found", arch.qemu_name()));
             println!("  Linux images: in a VM per container (linux/{})", arch.oci_name());
             println!("  VM kit:       {kit}");
             println!("  Accelerator:  {}", vm::detect_accel(arch).name());
             println!("  QEMU:         {qemu}");
+            println!("  Volumes:      {volumes}");
         }
         None => println!("  Linux images: unsupported on this architecture"),
     }

@@ -1,21 +1,30 @@
-//! Volumes (`-v HOST:CONTAINER:ro`) for Linux containers.
+//! Volumes (`-v HOST:CONTAINER[:ro]`) for Linux containers.
 //!
 //! A Linux container runs in its own VM, so a host folder can't be bind
-//! mounted (Renku's QEMU has no 9p/virtiofs host side). Instead the folder is
-//! copied in, read-only: `prepare_volumes` packs each host folder into a
-//! plain tar on a raw disk file (no padding: BFS has no sparse files) that the
-//! launcher attaches read-only as `/dev/vdc`, `/dev/vdd`, ... in order; the
-//! guest unpacks it into a tmpfs and mounts that read-only at the target.
-//! Nothing is ever copied back, so the host folder is never written.
-//! Read-write volumes are refused (`require_readonly`).
+//! mounted. Two ways in, chosen per start:
+//!
+//! - **Live** (QEMU has 9p, the kit can mount it): QEMU exports each host
+//!   folder over virtio-9p (`vm::Share`), read-only for `:ro`, and the
+//!   guest mounts it at the target. Writes go straight to the host folder.
+//! - **Copy** (no 9p): read-only volumes only. Each host folder is packed
+//!   into a plain tar on a raw disk file (no padding: BFS has no sparse
+//!   files) that the launcher attaches read-only as `/dev/vdc`, `/dev/vdd`,
+//!   ... in order; the guest unpacks it into a tmpfs and mounts that
+//!   read-only. Nothing is copied back. Read-write volumes are refused.
+//!
+//! kire's store is never shared: a volume inside it is refused; a volume
+//! containing it is refused read-write and shared read-only (live) or packed
+//! without it (copy).
 //!
 //! API used by the launcher (src/vmrun.rs):
 //!
 //! ```ignore
-//! pub struct VmVolume { pub host, pub target, pub disk, pub dev }
+//! pub enum Sharing { Live, Copy(String) }
+//! pub struct VmVolume { pub host, pub target, pub readonly, pub kind }
 //! impl VmVolume { pub fn config_entry(&self) -> serde_json::Value }
-//! pub fn require_readonly(mounts: &[MountSpec]) -> Result<()>
-//! pub fn prepare_volumes(work_dir: &Path, mounts: &[MountSpec], first_dev: usize, store_root: &Path) -> Result<Vec<VmVolume>>
+//! pub fn require_shareable(mounts: &[MountSpec], sharing: &Sharing) -> Result<()>
+//! pub fn prepare_volumes(work_dir: &Path, mounts: &[MountSpec], first_dev: usize,
+//!                        store_root: &Path, sharing: &Sharing) -> Result<Vec<VmVolume>>
 //! pub fn dev_name(index: usize) -> String   // 0 -> "vda", 2 -> "vdc"
 //! ```
 
@@ -28,25 +37,66 @@ use tar::{Builder, EntryType, Header};
 
 use crate::container::MountSpec;
 
+/// How volumes reach the VM this time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Shared live over 9p.
+    Live,
+    /// Copied in read-only; the string says why live sharing isn't available.
+    Copy(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum VolumeKind {
+    /// Raw disk file holding the tar (attached read-only) and its guest
+    /// device name, e.g. "vdc".
+    Tar { disk: PathBuf, dev: String },
+    /// Shared over 9p with this mount tag.
+    NineP { tag: String },
+}
+
 #[derive(Clone, Debug)]
 pub struct VmVolume {
     /// The host folder (canonical).
     pub host: PathBuf,
     /// Absolute path in the container.
     pub target: String,
-    /// Raw disk file holding the tar (attached read-only).
-    pub disk: PathBuf,
-    /// Guest device name, e.g. "vdc".
-    pub dev: String,
+    pub readonly: bool,
+    pub kind: VolumeKind,
 }
+
+/// What a kit too old for 9p entries opens as the volume's device, so it
+/// fails with a message that says why instead of mounting something else.
+const NINEP_OLD_KIT_DEV: &str = "9p-volume-needs-vm-kit-3";
 
 impl VmVolume {
     pub fn config_entry(&self) -> serde_json::Value {
-        serde_json::json!({
-            "dev": self.dev,
-            "target": self.target,
-            "readonly": true,
-        })
+        match &self.kind {
+            VolumeKind::Tar { dev, .. } => serde_json::json!({
+                "dev": dev,
+                "target": self.target,
+                "readonly": true,
+            }),
+            VolumeKind::NineP { tag } => serde_json::json!({
+                "kind": "9p",
+                "tag": tag,
+                "dev": NINEP_OLD_KIT_DEV,
+                "target": self.target,
+                "readonly": self.readonly,
+            }),
+        }
+    }
+
+    /// The QEMU export of a live volume.
+    pub fn share(&self) -> Option<crate::vm::Share> {
+        match &self.kind {
+            VolumeKind::NineP { tag } => Some(crate::vm::Share {
+                tag: tag.clone(),
+                path: self.host.clone(),
+                readonly: self.readonly,
+            }),
+            VolumeKind::Tar { .. } => None,
+        }
     }
 }
 
@@ -64,34 +114,38 @@ pub fn dev_name(index: usize) -> String {
     }
 }
 
-/// Linux containers only get read-only volumes.
-pub fn require_readonly(mounts: &[MountSpec]) -> Result<()> {
+/// Without live sharing, Linux containers only get read-only volumes.
+pub fn require_shareable(mounts: &[MountSpec], sharing: &Sharing) -> Result<()> {
+    let Sharing::Copy(why) = sharing else {
+        return Ok(());
+    };
     if let Some(mount) = mounts.iter().find(|mount| !mount.readonly) {
         bail!(
-            "Linux containers only support read-only volumes (-v {}:{}:ro); \
-             changes made in the container stay on its own disk",
-            mount.source,
-            mount.target
+            "read-write volume -v {src}:{dst} needs a QEMU with 9p (virtfs) support \
+             and VM kit 3 or later: {why}; -v {src}:{dst}:ro gives the container a \
+             read-only copy",
+            src = mount.source,
+            dst = mount.target
         );
     }
     Ok(())
 }
 
-/// Pack each volume's host folder into a disk file below `work_dir`.
-/// `first_dev` is the index of the first free virtio disk (2 = vdc).
-/// `store_root` (kire's store) is never packed: a volume inside it is
-/// refused, and a volume containing it leaves it out.
+/// Get each volume ready: a 9p share (live), or its host folder packed into
+/// a disk file below `work_dir` (copy). `first_dev` is the index of the
+/// first free virtio disk (2 = vdc). `store_root` (kire's store) is never
+/// shared or packed (see the module doc).
 pub fn prepare_volumes(
     work_dir: &Path,
     mounts: &[MountSpec],
     first_dev: usize,
     store_root: &Path,
+    sharing: &Sharing,
 ) -> Result<Vec<VmVolume>> {
-    require_readonly(mounts)?;
+    require_shareable(mounts, sharing)?;
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
-    fs::create_dir_all(work_dir).with_context(|| format!("creating {}", work_dir.display()))?;
     let store = fs::canonicalize(store_root).unwrap_or_else(|_| store_root.to_path_buf());
     let mut volumes = Vec::new();
     for (i, mount) in mounts.iter().enumerate() {
@@ -110,15 +164,36 @@ pub fn prepare_volumes(
                 store.display()
             );
         }
-        let disk = work_dir.join(format!("vol{i}.raw"));
-        write_volume_disk(&host, &disk, Some(&store))
-            .with_context(|| format!("packing volume {}", host.display()))?;
+        if store.starts_with(&host) && !mount.readonly {
+            bail!(
+                "volume {} contains kire's store ({}); the container could rewrite \
+                 kire's images and containers. Share a folder that doesn't contain \
+                 it, or add :ro",
+                mount.source,
+                store.display()
+            );
+        }
         volumes.push(VmVolume {
             host,
             target: mount.target.clone(),
+            readonly: mount.readonly,
+            kind: VolumeKind::NineP {
+                tag: format!("kirevol{i}"),
+            },
+        });
+    }
+    if *sharing == Sharing::Live {
+        return Ok(volumes);
+    }
+    fs::create_dir_all(work_dir).with_context(|| format!("creating {}", work_dir.display()))?;
+    for (i, volume) in volumes.iter_mut().enumerate() {
+        let disk = work_dir.join(format!("vol{i}.raw"));
+        write_volume_disk(&volume.host, &disk, Some(&store))
+            .with_context(|| format!("packing volume {}", volume.host.display()))?;
+        volume.kind = VolumeKind::Tar {
             disk,
             dev: dev_name(first_dev + i),
-        });
+        };
     }
     Ok(volumes)
 }
@@ -227,6 +302,10 @@ mod tests {
             .collect()
     }
 
+    fn copy() -> Sharing {
+        Sharing::Copy("no 9p here".into())
+    }
+
     fn mount(source: &Path, target: &str, readonly: bool) -> MountSpec {
         MountSpec {
             source: source.to_string_lossy().to_string(),
@@ -253,20 +332,24 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", src.join("link")).unwrap();
         let work = temp_dir("packwork");
         let mounts = vec![mount(&src, "/work", true)];
-        let vols = prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent")).unwrap();
-        assert_eq!(vols[0].dev, "vdc");
+        let vols = prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent"), &copy()).unwrap();
+        let VolumeKind::Tar { disk, dev } = &vols[0].kind else {
+            panic!("{:?}", vols[0].kind)
+        };
+        assert_eq!(dev, "vdc");
+        assert!(vols[0].share().is_none());
         assert_eq!(
             vols[0].config_entry(),
             serde_json::json!({"dev":"vdc","target":"/work","readonly":true})
         );
-        let names = entry_names(&vols[0].disk);
+        let names = entry_names(disk);
         assert!(names.contains(&("a.txt".into(), EntryType::Regular, 0o644)));
         assert!(names.contains(&("sub/run.sh".into(), EntryType::Regular, 0o755)));
         assert!(names
             .iter()
             .any(|(n, k, _)| n == "link" && *k == EntryType::Symlink));
         // No padding (BFS would write it all).
-        let len = fs::metadata(&vols[0].disk).unwrap().len();
+        let len = fs::metadata(disk).unwrap().len();
         assert!(len % 512 == 0 && len < 16 * 1024, "{len}");
         fs::remove_dir_all(&src).ok();
         fs::remove_dir_all(&work).ok();
@@ -277,9 +360,13 @@ mod tests {
         let src = temp_dir("rw");
         let work = temp_dir("rwwork");
         let mounts = vec![mount(&src, "/a", true), mount(&src, "/data", false)];
-        let err = prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent")).unwrap_err();
+        let why = copy();
+        let err = prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent"), &why).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("only support read-only volumes"), "{msg}");
+        assert!(
+            msg.contains("needs a QEMU with 9p (virtfs) support and VM kit 3 or later: no 9p here"),
+            "{msg}"
+        );
         assert!(msg.contains(":/data:ro"), "{msg}");
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
         fs::remove_dir_all(&src).ok();
@@ -293,19 +380,78 @@ mod tests {
         let store = home.join("store");
         let work = store.join("containers/c1/vol");
         fs::create_dir_all(&work).unwrap();
-        let vols = prepare_volumes(&work, &[mount(&home, "/root", true)], 2, &store).unwrap();
-        let names: Vec<String> = entry_names(&vols[0].disk)
-            .into_iter()
-            .map(|e| e.0)
-            .collect();
+        let vols =
+            prepare_volumes(&work, &[mount(&home, "/root", true)], 2, &store, &copy()).unwrap();
+        let VolumeKind::Tar { disk, .. } = &vols[0].kind else {
+            panic!()
+        };
+        let names: Vec<String> = entry_names(disk).into_iter().map(|e| e.0).collect();
         assert_eq!(names, vec!["notes.txt"]);
         // A volume inside the store is refused.
         let inside = [mount(&store.join("containers"), "/x", true)];
-        let err = prepare_volumes(&work, &inside, 2, &store).unwrap_err();
+        for sharing in [copy(), Sharing::Live] {
+            let err = prepare_volumes(&work, &inside, 2, &store, &sharing).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("inside kire's store"),
+                "{err:#}"
+            );
+        }
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn live_volumes_are_9p_shares() {
+        let src = temp_dir("live");
+        let work = temp_dir("livework").join("vol");
+        let mounts = vec![mount(&src, "/data", false), mount(&src, "/ro", true)];
+        let vols =
+            prepare_volumes(&work, &mounts, 2, Path::new("/nonexistent"), &Sharing::Live).unwrap();
+        // Nothing is packed.
+        assert!(!work.exists());
+        assert_eq!(
+            vols[0].config_entry(),
+            serde_json::json!({"kind":"9p","tag":"kirevol0","dev":"9p-volume-needs-vm-kit-3",
+                "target":"/data","readonly":false})
+        );
+        assert_eq!(vols[1].config_entry()["tag"], "kirevol1");
+        assert_eq!(vols[1].config_entry()["readonly"], true);
+        let share = vols[1].share().unwrap();
+        assert_eq!(
+            (share.tag.as_str(), share.path.as_path(), share.readonly),
+            ("kirevol1", src.as_path(), true)
+        );
+        fs::remove_dir_all(&src).ok();
+        fs::remove_dir_all(work.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn live_volume_containing_the_store_must_be_read_only() {
+        let home = temp_dir("livehome");
+        let store = home.join("store");
+        fs::create_dir_all(&store).unwrap();
+        let work = home.join("work");
+        let err = prepare_volumes(
+            &work,
+            &[mount(&home, "/h", false)],
+            2,
+            &store,
+            &Sharing::Live,
+        )
+        .unwrap_err();
         assert!(
-            format!("{err:#}").contains("inside kire's store"),
+            format!("{err:#}").contains("contains kire's store"),
             "{err:#}"
         );
+        // Read-only it is shared (the guest can't change anything).
+        let vols = prepare_volumes(
+            &work,
+            &[mount(&home, "/h", true)],
+            2,
+            &store,
+            &Sharing::Live,
+        )
+        .unwrap();
+        assert!(vols[0].share().unwrap().readonly);
         fs::remove_dir_all(&home).ok();
     }
 }

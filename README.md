@@ -65,12 +65,15 @@ machine, started with QEMU.
   lifecycle: `run`, `-it`, `-d`, `logs`, `ps`, `exec`, `stop`, `start`, `rm`.
   New options for Linux images: `-p HOST:CONTAINER`, `--network user|none`,
   `--memory`, `--cpus`.
-- **Volumes** (`src/vmvol.rs`): Linux containers get read-only volumes
-  only: `-v HOST:CONTAINER:ro` copies the folder into the VM at start and
-  mounts it read-only. A `-v` without `:ro` is refused; changes made in the
-  container stay on its own disk. They aren't live shared folders: Renku's
-  QEMU has no 9p/virtiofs host side, and kire never writes to the host
-  folder. kire's store is never copied into a volume.
+- **Volumes** (`src/vmvol.rs`): where QEMU has 9p (virtfs) support,
+  `-v HOST:CONTAINER[:ro]` shares the host folder live, read-write or
+  read-only: files the container writes are ordinary files of your user,
+  and host edits show up in the running container. Without 9p (Renku's
+  QEMU today) only `-v HOST:CONTAINER:ro` works: the folder is copied into
+  the VM at start and mounted read-only, and a `-v` without `:ro` is
+  refused. kire picks at each start; `KIRE_VM_9P=0` forces the copy. kire's
+  store is never shared or copied into a volume (a read-write volume
+  containing it is refused).
 - **Builds** (`src/vmbuild.rs`): `kire build` with a Linux `FROM` makes
   `COPY`/`ADD` layers on the host and runs each `RUN` step in a VM over an
   overlay; the changes come back as an OCI layer. The result is a normal
@@ -401,9 +404,12 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
   neither Haiku nor Linux are refused unless `--allow-foreign` is passed
   (and then the exec fails).
 * **Linux images: no `export`.** Their files live on a VM disk, not on BFS;
-  `kire export` refuses them (use `kire save`). `-v` volumes must be
-  read-only (`:ro`) and are copied in at start, not shared live; a running
-  Linux container does not see host-side changes to a volume.
+  `kire export` refuses them (use `kire save`). `-v` volumes are shared live
+  only with a QEMU that has 9p (virtfs) support; otherwise they must be
+  read-only (`:ro`) and are copied in at start, so the container doesn't
+  see host-side changes. In live volumes, `chown` to another owner fails on
+  Linux hosts, creating many small files is slow (~2 ms each), and writes
+  not yet flushed are lost if the VM is killed.
 * No namespaces, cgroups, PID isolation, network isolation, or capability
   model. On hosts with team-jail support a container only sees and signals
   teams in its own jail; otherwise it shares the host process table. The
@@ -435,7 +441,7 @@ equivalent to `KIRE_DEV_FILTER` and only affects how `/dev` is mounted.
   external `credsStore`/credential helper configurations are not read.
 * The store has no global lock. Linux containers and image disks are
   locked (a container can't be started or removed while another kire runs
-  it or copies its volumes back; an image disk is made once, and
+  it; an image disk is made once, and
   `kire vm prune` skips disks in use), but other concurrent mutating
   commands, and anything on Haiku containers, can race.
 

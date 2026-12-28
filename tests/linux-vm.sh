@@ -9,7 +9,8 @@
 #   KIRE        kire binary (default: kire in PATH)
 #   KIRE_ROOT   kire's store (default: a separate test store, ~/kire-test-root,
 #               so the user's images and containers are left alone)
-#   KIRE_VMKIT, KIRE_VM_ACCEL   passed through to kire
+#   KIRE_VMKIT, KIRE_VM_ACCEL   passed through to kire (the vol checks set
+#               KIRE_VM_9P=0 themselves to test the read-only fallback)
 #   T_TIMEOUT   seconds allowed for one kire command (default 300)
 #   T_ONLY      space-separated check-name prefixes to run (default: all)
 #
@@ -65,7 +66,7 @@ check_fail() {
 }
 
 cleanup() {
-	for c in kt-detach kt-web kt-m1 kt-m2; do "$K" rm -f "$c" >/dev/null 2>&1; done
+	for c in kt-detach kt-web kt-m1 kt-m2 kt-vol; do "$K" rm -f "$c" >/dev/null 2>&1; done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -87,7 +88,7 @@ if [ "${1:-}" = --tty ]; then
 fi
 
 echo "kire: $(command -v "$K" || echo "$K"), store $KIRE_ROOT"
-"$K" info 2>&1 | grep -E 'VM kit|Accelerator|QEMU' | sed 's/^/  /'
+"$K" info 2>&1 | grep -E 'VM kit|Accelerator|QEMU|Volumes' | sed 's/^/  /'
 echo
 
 # --- VM kit: the released kit downloads and verifies (skipped with KIRE_VMKIT)
@@ -195,17 +196,60 @@ if want net; then
 	check_fail net.publish-haiku-refused kire run --rm -p 18081:80 haiku:latest /boot/system/bin/true
 fi
 
-# --- volumes (read-only copies; read-write is refused)
+# --- volumes: live (9p) where kire's info says so, else read-only copies
 if want vol; then
 	V=$WORK/vol; mkdir -p "$V/sub"; echo in-ro > "$V/a.txt"; echo keep > "$V/sub/k.txt"
 	check vol.ro-read "in-ro" kire run --rm -v "$V:/data:ro" "$ALPINE" cat /data/a.txt
 	check vol.ro-subdir "keep" kire run --rm -v "$V:/data:ro" "$ALPINE" cat /data/sub/k.txt
 	check vol.ro-write-fails "denied" kire run --rm -v "$V:/data:ro" "$ALPINE" sh -c 'echo x > /data/new 2>/dev/null && echo written || echo denied'
 	[ ! -e "$V/new" ] && ok vol.ro-host-untouched || ko vol.ro-host-untouched "$V/new appeared"
-	check_fail vol.rw-refused kire run --rm -v "$V:/data" "$ALPINE" true
-	grep -q "only support read-only volumes" "$LOG" && ok vol.rw-refused-message || ko vol.rw-refused-message "$(cat "$LOG")"
 	W2=$WORK/vol2; mkdir -p "$W2"; echo two > "$W2/b.txt"
 	check vol.two-volumes "in-ro|two" kire run --rm -v "$V:/a:ro" -v "$W2:/b:ro" "$ALPINE" sh -c 'printf "%s|" "$(cat /a/a.txt)"; cat /b/b.txt'
+	# Without 9p (forced off here) read-write volumes are refused.
+	check_fail vol.copy-rw-refused env KIRE_VM_9P=0 timeout -s KILL "$TO" "$K" run --rm -v "$V:/data" "$ALPINE" true
+	grep -q "needs a QEMU with 9p (virtfs) support" "$LOG" && ok vol.copy-rw-refused-message || ko vol.copy-rw-refused-message "$(cat "$LOG")"
+	check vol.copy-ro-read "in-ro" env KIRE_VM_9P=0 timeout -s KILL "$TO" "$K" run --rm -v "$V:/data:ro" "$ALPINE" cat /data/a.txt
+	# A read-write volume containing kire's store is refused either way.
+	check_fail vol.rw-store-refused kire run --rm -v "$(dirname "$KIRE_ROOT"):/data" "$ALPINE" true
+	if "$K" info 2>/dev/null | grep -q 'Volumes: *live'; then
+		L=$WORK/live; mkdir -p "$L"; echo host > "$L/h.txt"
+		check vol.rw-read-write "host" kire run --rm -v "$L:/data" "$ALPINE" sh -c 'cat /data/h.txt; echo from-container > /data/c.txt; mkdir /data/d; echo "#!/bin/sh" > /data/d/run.sh; chmod 755 /data/d/run.sh'
+		[ "$(cat "$L/c.txt" 2>/dev/null)" = from-container ] && ok vol.rw-host-sees-write || ko vol.rw-host-sees-write "$L/c.txt: $(cat "$L/c.txt" 2>&1)"
+		owner=$(ls -ln "$L/c.txt" | awk '{print $3}'); mode=$(ls -l "$L/d/run.sh" | cut -c1-10)
+		[ "$owner" = "$(id -u)" ] && [ "$mode" = "-rwxr-xr-x" ] && ok vol.rw-owner-mode || ko vol.rw-owner-mode "owner $owner (want $(id -u)), run.sh $mode"
+		# The running container sees a host edit.
+		if kire run -d --name kt-vol -v "$L:/data" "$ALPINE" sh -c 'for i in $(seq 120); do [ "$(cat /data/edit 2>/dev/null)" = changed ] && { echo seen > /data/seen; exit 0; }; sleep 0.5; done; exit 1' >"$LOG" 2>&1; then
+			sleep 2; echo changed > "$L/edit"
+			i=0; while [ ! -s "$L/seen" ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+			[ -s "$L/seen" ] && ok vol.rw-host-edit-live || ko vol.rw-host-edit-live "the container didn't see the edit in ${i}s"
+			"$K" rm -f kt-vol >/dev/null 2>&1
+		else
+			ko vol.rw-host-edit-live "kire run -d failed"
+		fi
+		# Symlinks made in the container resolve in the container: no way out.
+		echo secret > "$WORK/outside.txt"
+		check vol.rw-symlink-escape "blocked" kire run --rm -v "$L:/data" "$ALPINE" sh -c "ln -s / /data/root; ln -s ../.. /data/up; echo x > /data/up/escaped; echo x > /data/root/escaped2; cat /data/up/$(basename "$WORK")/outside.txt /data/../outside.txt 2>/dev/null || echo blocked"
+		[ ! -e "$WORK/escaped" ] && [ ! -e "$(dirname "$WORK")/escaped" ] && [ ! -e /escaped2 ] && ok vol.rw-symlink-no-write || ko vol.rw-symlink-no-write "a write went outside $L"
+		check vol.rw-ro-share "denied" kire run --rm -v "$L:/data:ro" "$ALPINE" sh -c 'echo x > /data/ro-new 2>/dev/null && echo written || echo denied'
+		# A build in a volume: untar, make, run; then a host edit is rebuilt.
+		BS=$WORK/bsrc; mkdir -p "$BS/hello"
+		printf '#include <stdio.h>\nint main(void) { puts("v1"); return 0; }\n' > "$BS/hello/hello.c"
+		printf 'hello: hello.o\n\t$(CC) -o $@ hello.o\n' > "$BS/hello/Makefile"
+		tar -C "$BS" -czf "$L/hello.tgz" hello
+		B4=$WORK/ctx4; mkdir -p "$B4"
+		printf 'FROM %s\nRUN apk add --no-cache make gcc musl-dev\n' "$ALPINE" > "$B4/Containerfile"
+		if kire build -t kt/cc:1 "$B4" >"$LOG" 2>&1; then
+			check vol.rw-build "v1" kire run --rm -v "$L:/src" -w /src kt/cc:1 sh -c 'tar xzf hello.tgz && make -C hello -s && ./hello/hello'
+			sleep 1; printf '#include <stdio.h>\nint main(void) { puts("v2"); return 0; }\n' > "$L/hello/hello.c"
+			check vol.rw-rebuild "v2" kire run --rm -v "$L:/src" -w /src kt/cc:1 sh -c 'make -C hello -s && ./hello/hello'
+		else
+			ko vol.rw-build "kire build of a cc image failed"
+		fi
+	else
+		sk vol.live "kire info: volumes are read-only copies here (QEMU without 9p, or an older VM kit)"
+		check_fail vol.rw-refused kire run --rm -v "$V:/data" "$ALPINE" true
+		grep -q "needs a QEMU with 9p (virtfs) support" "$LOG" && ok vol.rw-refused-message || ko vol.rw-refused-message "$(cat "$LOG")"
+	fi
 fi
 
 # --- build

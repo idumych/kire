@@ -76,7 +76,8 @@ download and install a kit at a time.
 Kernel: an LTS kernel (6.12.x), built-in (no modules): virtio-pci,
 virtio-mmio, virtio-blk, virtio-net, virtio-console, virtio-rng, ext4 (also
 serves ext2), overlayfs, tmpfs, devtmpfs (+automount), devpts, proc, sysfs,
-cgroup2, unix sockets, IPv4, IPv6, netfilter not needed, 8250 serial,
+cgroup2, unix sockets, IPv4, IPv6, 9p over virtio (live volumes; in the
+kernel since kit 2, mounted by init from kit 3), netfilter not needed, 8250 serial,
 x86 ACPI poweroff / arm64 PSCI, `CONFIG_PANIC_TIMEOUT=-1`. Boots in well under
 a second under KVM.
 
@@ -88,7 +89,11 @@ All disks are virtio-blk, attached in this order, so guest names are fixed:
 |---|---|---|
 | `/dev/vda` | the disk being worked on (see modes) | rw |
 | `/dev/vdb` | config block (raw) | ro |
-| `/dev/vdc`… | layer blobs (unpack mode) or volume tars (run/build modes), in the order the config lists them | ro or rw |
+| `/dev/vdc`… | layer blobs (unpack mode) or volume tars (run/build modes; copied volumes only), in the order the config lists them | ro or rw |
+
+Live volumes are not disks: each is a `virtio-9p-pci` device (PCI slots
+5-7, eight functions each, so at most 24) exporting a host folder under the
+mount tag `kirevolN` (see "Volumes" below).
 
 Host formats: image and container disks are **qcow2** (BFS has no sparse
 files; qcow2 grows as needed). Layer blobs are attached as `format=raw`
@@ -142,7 +147,8 @@ container's changes persist across stop/start and vanish with `rm`.
  "tty":false, "stdin":false, "rows":24, "cols":80,
  "network":"user",        // "user" or "none"
  "dns":["10.0.2.3"],
- "volumes":[{"dev":"vdc","target":"/work","readonly":true}],
+ "volumes":[{"kind":"9p","tag":"kirevol0","dev":"9p-volume-needs-vm-kit-3","target":"/src","readonly":false},
+            {"dev":"vdc","target":"/work","readonly":true}],   // live (9p) or copied (tar disk), see "Volumes"
  "keep_running":false}    // true: init stays up after the command exits only if exec sessions are open (unused in v1)
 ```
 
@@ -173,24 +179,95 @@ OCI layer tar** (overlay whiteouts → `.wh.` files, opaque dirs →
 Host reads it, gzips it, computes digests, and applies it to make the next
 build disk (unpack mode, incremental: vda backing = previous disk, one layer).
 
-### Volumes (`-v`) on the disk
+### Volumes (`-v`)
 
-Linux containers get **read-only** volumes only: `-v HOST:PATH:ro`. A `-v`
-without `:ro` is refused at create/run time ("Linux containers only support
-read-only volumes (-v HOST:PATH:ro); changes made in the container stay on
-its own disk"). Renku's QEMU can't share a folder live (no 9p/virtiofs), and
-merging a container's changes back into a live host folder kept producing
-bugs (lost host edits and attributes, writes outside the folder, races
-between containers, a hostile guest filling the host disk), so kire never
-writes to a volume's host folder.
+A Linux container runs in its own VM, so a host folder can't be bind
+mounted. kire picks one of two ways at every start (`vm::volume_sharing`):
 
-Each volume is a raw disk holding the host folder as a plain tar, attached
-read-only (`vdc`… after any other disks, in `-v` order). No padding: BFS has
-no sparse files, and a tar is a whole number of 512-byte blocks. kire's own
-store is never packed: a volume inside it is refused, a volume containing it
-(`-v ~:/root`) leaves it out. Each file is packed at the size it had when
-stat'ed, so a file growing while it is read can't grow the disk. The disks
-are deleted after the run.
+**Live (9p)**, when QEMU can export a folder (its `-machine none -device
+help` lists `virtio-9p-pci`; about 20 ms, run at each start) and the kit
+can mount it (kit 3 or later, or a `KIRE_VMKIT` directory).
+`KIRE_VM_9P=0` turns it off (tests use it for the fallback). Every volume,
+`:ro` or not, is the host folder itself:
+
+    -fsdev local,id=fsN,path=<canonical host dir>,security_model=none,multidevs=remap[,readonly=on]
+    -device virtio-9p-pci,fsdev=fsN,mount_tag=kirevolN,addr=0x05.N…
+
+and init mounts it at the target with `-t 9p -o
+trans=virtio,version=9p2000.L,msize=512000,cache=mmap,access=client`
+(plus `MS_RDONLY` for `:ro`). Changes go straight to the host folder; host
+edits show up in the running container; two containers sharing a folder
+see each other's writes, like Docker bind mounts.
+
+- `security_model=none`: QEMU creates files as the user running it (kire's
+  user), with the modes the guest asks for, so a file the container writes
+  is an ordinary file of the invoking user with its real mode. Changing
+  ownership (`chown`) needs that user to be allowed to, so on Linux hosts
+  (QEMU unprivileged) `chown` to another owner fails with EPERM (GNU tar
+  as root: use `--no-same-owner`; busybox tar ignores it); on Renku, where
+  everything runs as uid 0, it should work (untested: Renku's QEMU has no
+  9p yet). The container sees the host's owners
+  and modes. `mapped-xattr`/`mapped-file` would fake ownership in
+  `user.virtfs.*` xattrs or hidden `.virtfs_metadata` folders and create
+  every host file 0600/0700 (the real mode only in the metadata), so
+  scripts the container makes would not be executable on the host.
+  `passthrough` needs QEMU to run as root.
+- `access=client`: the guest kernel checks permissions against those modes
+  and owners (a non-root container user can't write into a folder it
+  doesn't own, as with Docker); with the default `access=user` QEMU would
+  allow anything the host user may do.
+- `cache=mmap`: read-ahead and write-back page cache, no metadata cache, so
+  attributes are fetched on every lookup and host edits are seen at the
+  next open (measured: a host rewrite shows on the next `cat`; `cache=loose`
+  never showed it). Writes reach the host
+  when the file is closed or flushed, or within seconds by write-back; on a
+  normal exit init syncs before powering off, but a killed VM (`kire rm
+  -f`, `stop` past its timeout) loses data not yet written back.
+  `cache=none` had the same metadata cost and 5-10 times slower big-file
+  I/O.
+- `msize=512000`: the largest message the 6.12 virtio transport takes (it
+  clamps bigger values to it); 128 KiB read a 512 MiB file about a third
+  slower.
+- `multidevs=remap`: a folder spanning several host filesystems gets
+  distinct inode numbers instead of colliding ones.
+
+Symlinks are resolved in the guest (a symlink to `/` or `../..` in a volume
+points into the container, not the host), and QEMU's local backend opens
+every path component below the shared folder without following symlinks,
+so the guest can't reach outside it; `readonly=on` makes QEMU refuse every
+write to a `:ro` volume. kire's store is never shared: a volume inside it is
+refused, and a volume containing it (`-v ~:/root`) is refused read-write
+(the container could rewrite kire's images and containers) and shared
+read-only.
+
+Cost (x86_64 KVM, host folder on tmpfs, 1 GiB guest): a 512 MiB file is
+written in ~0.3-0.6 s and read in ~0.3 s, as on the container's ext4. Small
+files are bound by QEMU's per-request latency (~0.1-0.3 ms): untarring 5,000
+1 KiB files takes ~11 s (ext4: 0.08 s), and reading them back ~2 s (0.2 s).
+A compile (Lua 5.4, `make -j2`) takes 3.2 s in a volume, 3.05 s on ext4.
+Starting a container with a volume costs no measurable time.
+
+**Copy (no 9p)**: read-only volumes only. A `-v` without `:ro` is refused at
+create and run time ("read-write volume -v HOST:PATH needs a QEMU with 9p
+(virtfs) support and VM kit 3 or later: <why>; -v HOST:PATH:ro gives the
+container a read-only copy"). Merging a container's changes back into a
+host folder kept producing bugs (lost host edits and attributes, writes
+outside the folder, races between containers, a hostile guest filling the
+host disk), so without 9p kire never writes to a volume's host folder.
+
+Each copied volume is a raw disk holding the host folder as a plain tar,
+attached read-only (`vdc`… after any other disks, in `-v` order). No
+padding: BFS has no sparse files, and a tar is a whole number of 512-byte
+blocks. kire's own store is never packed: a volume inside it is refused, a
+volume containing it (`-v ~:/root:ro`) leaves it out. Each file is packed at
+the size it had when stat'ed, so a file growing while it is read can't grow
+the disk. The disks are deleted after the run.
+
+A kit older than 3 doesn't know `"kind":"9p"`: it would open
+`/dev/<dev>`, so 9p entries carry `"dev":"9p-volume-needs-vm-kit-3"` and such
+a kit fails with "volume /src: /dev/9p-volume-needs-vm-kit-3: No such file or
+directory" instead of mounting something else. kire itself only shares live
+with a pinned kit of version 3 or later.
 
 ### `kire build` on the host (`src/build.rs`, `src/vmbuild.rs`)
 
@@ -336,10 +413,11 @@ init `log` messages), `logs/qemu.log` (QEMU's own output), `logs/stdio.log`
 
 ## Limits (documented, not bugs)
 
-- `-v` is read-only and a copy, not live: the host folder is packed into a
-  tar disk at start, so the container sees it as it was then. Read-write
-  volumes are refused; changes stay on the container's own disk (get files
-  out through the command's output, e.g. `tar c … | tar x` on the host).
+- `-v` is live only where QEMU has 9p (virtfs): today's Renku QEMU has
+  not, so there volumes are read-only copies packed at start, and
+  read-write volumes are refused. In live volumes, `chown` to another owner
+  fails on Linux hosts, small-file work is slow (~2 ms a file to create),
+  and data not yet written back is lost if the VM is killed.
 - One VM per container: about 1 s to start with NVMM, much slower under TCG.
 - No GPU, no `--privileged`, no host networking; UDP port publishing only if
   QEMU's slirp supports it (`hostfwd=udp:`).
@@ -438,10 +516,13 @@ opaque, nothing packed below them. A `RUN true` gives an empty tar. Then `exit` 
 written data first, sync, then the length at byte 0, sync, so a VM killed
 half way never leaves a valid length over stale data.
 
-**Volumes** (`vdN` from `volumes[].dev`): a plain tar at byte 0 (zero
-padding after it is fine), extracted into a tmpfs mounted at `target`
-(volumes live in guest RAM: keep them well under `--memory`), then
-remounted read-only, whatever `readonly` says. Nothing is written back.
+**Volumes**, by `volumes[].kind`. `"9p"` (kit 3+): mount the 9p export
+`tag` at `target` with the options under "Volumes" above, read-only if
+`readonly`. Absent (or `"tar"`): `vdN` from `volumes[].dev` holds a plain
+tar at byte 0 (zero padding after it is fine), extracted into a tmpfs
+mounted at `target` (volumes live in guest RAM: keep them well under
+`--memory`), then remounted read-only, whatever `readonly` says; nothing is
+written back. Any other kind is an error.
 
 **Errors** anywhere (bad config, mount failure, panic) → `{"t":"error",
 "kind":"other","msg":…}`, then power off. Init's own diagnostics go to the
