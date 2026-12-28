@@ -69,8 +69,8 @@ machine, started with QEMU.
   `-v HOST:CONTAINER[:ro]` shares the host folder live, read-write or
   read-only: files the container writes are ordinary files of your user,
   and host edits show up in the running container. Renku's packaged QEMU
-  doesn't have it yet; a patch that adds it is on the `qemu-9p-virtfs`
-  branch of github.com/idumych/RenkuOSPorts.
+  doesn't have it yet; a patch that adds it is proposed in
+  RenkuOS/RenkuOSPorts#104.
   Without 9p only `-v HOST:CONTAINER:ro` works: the folder is copied into
   the VM at start and mounted read-only, and a `-v` without `:ro` is
   refused. kire picks at each start; `KIRE_VM_9P=0` (or `off`) forces the
